@@ -191,6 +191,17 @@ fn settings_page() {
     let mut h = harness([640.0, 520.0], egui::Theme::Light, 1.0);
     (h.state_mut().page, h.state_mut().section) = (true, 4);
     saver([640.0, 520.0], egui::Theme::Light, 1.0)(&mut h, "09e-ayarlar-dar");
+    // Updates: a newer version this folder cannot take, so the releases page link shows too.
+    let result = "Son denetim 14.12.2026 10:30: 0.2.0 çıktı; bu klasöre yazılamadığı için kendiliğinden kurulamıyor.".to_owned();
+    update::pretend(update::State { last: Some(1), available: true, result });
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        let mut h = harness([1280.0, 800.0], theme, 1.0);
+        (h.state_mut().page, h.state_mut().section) = (true, 6);
+        saver([1280.0, 800.0], theme, 1.0)(&mut h, "09f-ayarlar-guncelleme");
+    }
+    let mut h = harness([800.0, 520.0], egui::Theme::Dark, 1.0);
+    h.state_mut().status = "Güncelleme hazır, bir sonraki açılışta kullanılacak".to_owned();
+    saver([800.0, 520.0], egui::Theme::Dark, 1.0)(&mut h, "01c-ana-sayfa-guncelleme");
 }
 
 /// Every Segoe Fluent Icons glyph the UI uses, with its code point: a missing one shows as an empty box.
@@ -198,7 +209,7 @@ fn icons() {
     const USED: &str = "E70F E7AD E74D E72B E7A7 E7A6 E74E E7A8 E706 E790 E7B3 E710 E738 E76B E76C E8E5 E8D2 E91B E9A6 E740 E73F E713 \
                         E73E E70D E7E8 E8B7 E945 E714 E71B E721 E770 E8A7 E71E E737 E7F4 E768 E769 E767 E74F ED1E E8D6 E80F E711 EA3A \
                         E80A E783 E946 E892 E893 ED3C ED3D E8EE E8ED E8B1 E993 E994 E995 E7F0 E712 EC4A E916 E7AC E90F E8FB E722 \
-                        E838 E8DA E7C3 E9D9";
+                        E838 E8DA E7C3 E9D9 E895";
     let mut h = Harness::builder().with_size([900.0, 520.0]).with_context_setup(|ctx| theme::setup(ctx)).wgpu().build_ui(|ui| {
         Frame::new().fill(theme::of(true).window).inner_margin(Margin::same(12)).show(ui, |ui| {
             ui.set_min_size(vec2(876.0, 496.0));

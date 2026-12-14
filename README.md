@@ -11,11 +11,25 @@ A fast, light photo viewer and editor and video player for Windows 11, written i
 
 ## Install
 
-Download the zip from Releases, unpack it anywhere, and run `rustview.exe`. Keep `libmpv-2.dll` next to it; without it photos still work and videos show a message.
+**Setup (recommended):** download `rustview-setup-<version>.exe` from [Releases](https://github.com/VolaMito/rustview/releases) and run it. It installs for your user only, without an admin prompt, into `%LOCALAPPDATA%\Programs\rustview`, adds a Start menu entry, and starts rustview when it finishes.
 
-On first start rustview registers itself for photo and video files, starts running in the background and adds itself to startup. All three can be turned off in Settings. Windows only lets *you* choose the default app, so rustview opens the Default apps page once and shows which file types already open with it.
+**Portable:** download `rustview-<version>.zip`, unpack it anywhere, and run `rustview.exe`. Keep `libmpv-2.dll` next to it; without it photos still work and videos show a message. If you install with the setup later, the installed copy takes over the file types and autostart from the portable one.
+
+On its first start rustview registers itself for photo and video files, starts running in the background and adds itself to startup. All three can be turned off in Settings. Windows only lets *you* choose the default app, so rustview opens the Default apps page once and shows on its home screen which file types already open with it. Installing a newer setup over an existing one keeps your settings and does none of this again.
 
 The exe is not code-signed, so SmartScreen or an antivirus may warn. The source is here to read and build.
+
+## Updates
+
+Once a day at most, rustview asks GitHub for the latest release. If it is newer, it downloads the new `rustview.exe`, checks it against the release's `SHA256SUMS.txt`, and puts it in place of the old one; the new version runs from the next start (while rustview waits hidden in the background, it restarts into it at once). Nothing else is sent: no personal data, no usage statistics. The video library (`libmpv-2.dll`) is only updated by a new setup.
+
+To turn this off: Settings → Güncellemeler → "Güncellemeleri otomatik kur". rustview then never goes online by itself; "Şimdi denetle" still checks when you ask. A copy in a folder it cannot write to (for example under Program Files) only tells you that an update exists and links to the releases page.
+
+The checksum comes from the same release as the exe: it catches a download that was damaged or cut short, not a release someone else published with access to the GitHub account.
+
+## Uninstall
+
+Settings → Apps → Installed apps → rustview → Uninstall. This closes rustview (asking about unsaved edits first), removes its file type registration, its startup entry and its files, and asks whether to delete your settings too (`%APPDATA%\RustView` and `%LOCALAPPDATA%\RustView`). For a portable copy: run `rustview.exe --unregister`, then delete the folder.
 
 ## Build
 

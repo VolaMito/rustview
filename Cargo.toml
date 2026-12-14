@@ -20,7 +20,11 @@ zune-jpeg = "0.5"
 windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    # The updater (src/update.rs): HTTPS with Windows' certificate checks, SHA-256, the local time.
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_SystemInformation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",

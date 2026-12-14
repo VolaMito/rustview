@@ -13,6 +13,7 @@ mod snapshots;
 mod theme;
 mod tools;
 mod tray;
+mod update;
 mod video;
 
 use eframe::egui::{
@@ -72,9 +73,14 @@ fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let flag = args.first().and_then(|a| a.to_str());
     // For installers and scripts: no window, the exit code tells the result.
-    if let Some(flag) = flag.filter(|f| matches!(*f, "--register" | "--unregister")) {
-        let result = if flag == "--register" { register::register() } else { register::unregister() };
-        std::process::exit(result.is_err() as i32);
+    if let Some(flag) = flag.filter(|f| matches!(*f, "--register" | "--unregister" | "--quit")) {
+        let ok = match flag {
+            "--register" => register::register().is_ok(),
+            "--quit" => instance::quit(),
+            // The background copy goes first: it would keep its tray icon, and the uninstaller could not delete the exe.
+            _ => instance::quit() & register::unregister().and_then(|()| register::set_autostart(false)).is_ok(),
+        };
+        std::process::exit(!ok as i32);
     }
     if flag == Some("--bench-send") {
         bench::send(args.get(1).map(PathBuf::from), args.get(2).map(PathBuf::from));
@@ -102,7 +108,16 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // Every window tries to listen, so turning "Tek pencere" on works without a restart; only the first one gets the pipe.
-    let pipe = if bench && !handoff { None } else { instance::listen() };
+    let mut pipe = if bench && !handoff { None } else { instance::listen() };
+    // Started by `update::restart`: the version this one replaced is still on its way out, with the pipe.
+    let updated = hidden && args.get(1).is_some_and(|a| a == "--updated");
+    for _ in 0..60 {
+        if pipe.is_some() || !updated {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        pipe = instance::listen();
+    }
     // A running rustview shows the file, or without one its window; a second background start has nothing to do.
     // Before anything else is loaded: this process ends here, the photo decodes in the other one.
     if pipe.is_none() && !bench && (hidden || settings.single_instance && instance::send(path.as_deref(), edit)) {
@@ -120,7 +135,11 @@ fn main() -> eframe::Result {
         settings.keep_running = true;
         // Now, so the next start is not a first one even if this process never exits normally.
         let _ = settings.save();
+    } else if !bench {
+        // Off the start's path: a few registry reads, and writes only when another copy registered last.
+        std::thread::spawn(register::heal);
     }
+    update::set_auto(settings.auto_update);
     // Like the photo above: mpv loads and starts while the window is made. Not before the hand-off, which needs none.
     if video {
         let settings = settings.clone();
@@ -170,6 +189,11 @@ fn main() -> eframe::Result {
             app.settings = settings;
             app.video.gl_proc = cc.get_proc_address.clone();
             app.owner = pipe.is_some();
+            // One updater per session: the process the others hand their files to.
+            if app.owner {
+                update::start(&cc.egui_ctx);
+            }
+            app.updated = updated;
             app.inbox = if bench && !handoff { bench::inbox(&cc.egui_ctx) } else { pipe.map(|pipe| instance::serve(pipe, cc.egui_ctx.clone())) };
             bench::handoff(&cc.egui_ctx);
             (app.hidden, app.start_hidden) = (hidden || handoff, hidden || handoff);
@@ -186,25 +210,32 @@ fn main() -> eframe::Result {
         }),
     );
     bench::closed();
+    update::restart();
     result
 }
 
 /// The user's own first start (`no_settings`: see `settings::first_start`). Never for autostart, the bench,
 /// registry flags or tests, whatever the settings file says: only this start registers, autostarts and opens Settings.
+/// The setup's own start at its end is one when the user has no settings yet; an upgrade keeps them, so it is not.
 fn first_run(flag: Option<&str>, no_settings: bool) -> bool {
     // `--edit` comes from Explorer's Edit verb, a file from a double-click: the user started those.
     let special = flag.is_some_and(|f| f.starts_with("--") && f != "--edit");
     no_settings && !special && !cfg!(test) && !bench::on()
 }
 
-/// Appends every panic to `%LOCALAPPDATA%\RustView\crash.log`; a GUI app has no console to print it to.
+/// Appends every panic to the log.
 fn log_panic(info: &std::panic::PanicHookInfo) {
+    log(&info.to_string());
+}
+
+/// Appends a line to `%LOCALAPPDATA%\RustView\crash.log`; a GUI app has no console to print it to. Never in tests.
+fn log(line: &str) {
     use std::io::Write;
-    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("RustView")) else { return };
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("RustView")).filter(|_| !cfg!(test)) else { return };
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let _ = std::fs::create_dir_all(&dir);
     let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log"));
-    let _ = file.and_then(|mut f| writeln!(f, "{secs} {info}"));
+    let _ = file.and_then(|mut f| writeln!(f, "{secs} {line}"));
 }
 
 /// Physical pixels per point of the monitor at this physical position; None when no monitor is there now (e.g. unplugged).
@@ -572,6 +603,10 @@ struct App {
     /// The settings page shown, and the text searched for across all of them.
     section: usize,
     query: String,
+    /// Started by the updater's restart: the first time the window shows, a toast says so.
+    updated: bool,
+    /// The "update ready" toast was shown.
+    told: bool,
 }
 
 impl App {
@@ -634,6 +669,8 @@ impl App {
             swatches: None,
             section: 0,
             query: String::new(),
+            updated: false,
+            told: false,
         }
     }
 
@@ -1454,6 +1491,24 @@ impl eframe::App for App {
                 self.page |= action == tray::Action::Settings;
             }
         }
+        // `--quit` (setup, uninstall): exits like the tray's "Çıkış", unsaved edits asked about below.
+        if self.owner && instance::quit_asked() {
+            self.quit = true;
+            if !self.hidden {
+                self.reveal(ctx);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // A new exe is in place: hidden (so nothing is open) this process restarts into it, a visible window says so once.
+        if update::ready() && self.owner && !self.quit {
+            if self.hidden {
+                update::restart_later();
+                self.quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if !std::mem::replace(&mut self.told, true) {
+                self.status = "Güncelleme hazır, bir sonraki açılışta kullanılacak".to_owned();
+            }
+        }
         // Here, not in `ui`: a minimized or covered window gets no `ui`, and its close (tray "Çıkış") went through
         // without asking about unsaved edits. The question is a system dialog, so it needs no frame of ours.
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -1543,6 +1598,9 @@ impl eframe::App for App {
             // The frame that hides: the window never comes back showing the last file.
             egui::CentralPanel::default().frame(Frame::new().fill(p.window)).show(ui, |_| {});
             return;
+        }
+        if std::mem::take(&mut self.updated) {
+            self.status = format!("rustview {} sürümüne güncellendi.", env!("CARGO_PKG_VERSION"));
         }
         // The chosen theme; "Sistem" follows Windows (egui hears when it changes). The title bar follows the theme.
         let want = match self.settings.theme {
@@ -1774,7 +1832,7 @@ mod tests {
 
     #[test]
     fn first_run_never_from_bench_background_or_tests() {
-        for flag in ["--bench", "--bench-send", "--background", "--register", "--unregister"] {
+        for flag in ["--bench", "--bench-send", "--background", "--register", "--unregister", "--quit"] {
             assert!(!first_run(Some(flag), true), "{flag}");
         }
         // Even a plain start or a double-click with no settings file: test builds never register or open Settings.

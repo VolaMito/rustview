@@ -182,6 +182,28 @@ pub fn set_autostart(on: bool) -> Result<()> {
     }
 }
 
+/// Another copy of rustview.exe registered last (say the portable one, before installing): this one takes its place,
+/// for the file types and for autostart. Only what is there already is rewritten; a developer build never does this.
+pub fn heal() {
+    let Ok(exe) = exe() else { return };
+    if off() || super::update::dev(std::path::Path::new(&exe)) {
+        return;
+    }
+    let open = get(REGISTERED, NAMES.value).and_then(|_| get(&format!(r"Software\Classes\{}\shell\open\command", NAMES.image), ""));
+    let (files, run) = stale(open.as_deref(), get(RUN, NAMES.value).as_deref(), &exe);
+    if files {
+        let _ = register();
+    }
+    if run {
+        let _ = set_autostart(true);
+    }
+}
+
+/// Whether the stored open command (None: not registered) and Run value (None: no autostart) point elsewhere than `exe`.
+fn stale(open: Option<&str>, run: Option<&str>, exe: &str) -> (bool, bool) {
+    (open.is_some_and(|o| o != command(exe, false)), run.is_some_and(|r| r != run_command(exe)))
+}
+
 /// Windows' own default-apps page for rustview, where the user makes it the default.
 pub fn open_default_apps() {
     if off() {
@@ -222,6 +244,17 @@ mod tests {
     #[test]
     fn autostart_runs_hidden() {
         assert_eq!(run_command(r"C:\a b\rustview.exe"), r#""C:\a b\rustview.exe" --background"#);
+    }
+
+    #[test]
+    fn a_copy_elsewhere_is_rewritten_only_where_registered() {
+        let (portable, installed) = (r"D:\Araçlar\rustview\rustview.exe", r"C:\Users\a\AppData\Local\Programs\rustview\rustview.exe");
+        let (open, run) = (command(portable, false), run_command(portable));
+        assert_eq!(stale(Some(&open), Some(&run), installed), (true, true));
+        assert_eq!(stale(Some(&open), Some(&run), portable), (false, false));
+        assert_eq!(stale(None, None, installed), (false, false), "turned off stays off");
+        assert_eq!(stale(Some(&command(installed, false)), Some(&run), installed), (false, true));
+        heal();
     }
 
     #[test]

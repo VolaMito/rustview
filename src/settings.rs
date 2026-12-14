@@ -69,6 +69,8 @@ settings! {
     video_subs: bool = true;
     /// Set with the player's volume slider, kept for the next start.
     volume: u8 = 100, if |v: &u8| *v <= 100;
+    /// The daily check for a new release, which installs it (src/update.rs). Off: no network unless asked.
+    auto_update: bool = true;
 }
 
 /// System follows Windows' app mode (also when it changes while rustview runs).
@@ -214,13 +216,14 @@ impl Settings {
 }
 
 /// The pages of the settings, as the left navigation lists them.
-const SECTIONS: [(&str, &str); 6] = [
+const SECTIONS: [(&str, &str); 7] = [
     ("\u{E7E8}", "Çalışma şekli"),
     ("\u{E790}", "Görünüm"),
     ("\u{E8B7}", "Dosyalar"),
     ("\u{E945}", "Performans"),
     ("\u{E714}", "Video"),
     ("\u{E71B}", "Entegrasyon"),
+    ("\u{E895}", "Güncellemeler"),
 ];
 const SEARCH: &str = "\u{E721}";
 
@@ -337,6 +340,26 @@ fn settings_cards(ui: &mut egui::Ui, f: &mut Filter, s: &mut Settings, status: &
     }
     let card = "Ana sayfada hangi türlerin rustview ile açıldığını gösterir; hepsi rustview'deyken kendiliğinden gizlenir.";
     f.toggle(ui, 5, "\u{E80F}", &mut s.setup_card, "Hızlı kurulum kartı", card);
+
+    let auto = "Günde en çok bir kez GitHub'daki son sürüme bakılır. Yenisi indirilir, doğrulanır ve bir sonraki açılışta kullanılır. \
+                Kapalıyken rustview kendiliğinden internete bağlanmaz.";
+    f.toggle(ui, 6, "\u{E895}", &mut s.auto_update, "Güncellemeleri otomatik kur", auto);
+    let (state, busy) = (update::state(), update::busy());
+    let result = if busy {
+        "Denetleniyor…"
+    } else if state.result.is_empty() {
+        "Henüz denetlenmedi."
+    } else {
+        state.result.as_str()
+    };
+    f.row(ui, 6, "\u{E946}", &format!("Sürüm {}", env!("CARGO_PKG_VERSION")), result, |ui| {
+        if ui.add_enabled(!busy, Btn::secondary("", "Şimdi denetle")).clicked() {
+            update::check_now(ui.ctx());
+        }
+        if state.available && !busy && ui.add(Btn::secondary("\u{E8A7}", "Sürümler sayfası")).clicked() {
+            update::open_releases();
+        }
+    });
 }
 
 /// One page in the left navigation: 36 px, the selected one filled and marked with a short accent bar.
@@ -451,6 +474,7 @@ impl App {
         if (self.settings.keep_running, self.settings.tray_icon) != (before.keep_running, before.tray_icon) {
             self.sync_tray(ui.ctx());
         }
+        update::set_auto(self.settings.auto_update);
         if self.settings.video_hwdec != before.video_hwdec {
             self.video.send(&["set", "hwdec", if self.settings.video_hwdec { "auto-safe" } else { "no" }]);
         }

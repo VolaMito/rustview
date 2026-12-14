@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use windows::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
@@ -16,6 +17,16 @@ use windows::core::HSTRING;
 
 /// A file and whether to open it in edit mode. An empty path only brings the window back (a start without a file).
 pub type Request = (PathBuf, bool);
+
+/// A message is a u16 kind, then the path: 0 opens it, 1 opens it for editing, 2 (no path) exits.
+/// Any other kind (from a newer version, say after an update) is answered and otherwise ignored.
+const QUIT: u16 = 2;
+static QUIT_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// `--quit` arrived since the last call.
+pub fn quit_asked() -> bool {
+    QUIT_ASKED.swap(false, Relaxed)
+}
 
 /// Per session, so another signed-in user's window never gets our files. Tests and the bench have their own,
 /// so they never reach the user's running rustview.
@@ -52,9 +63,16 @@ pub fn serve(pipe: File, ctx: eframe::egui::Context) -> mpsc::Receiver<Request> 
                 && n >= 2
             {
                 let wide: Vec<u16> = buf[..n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                crate::background::show();
-                if tx.send((OsString::from_wide(&wide[1..]).into(), wide[0] == 1)).is_err() {
-                    return;
+                match wide[0] {
+                    0 | 1 => {
+                        crate::background::show();
+                        if tx.send((OsString::from_wide(&wide[1..]).into(), wide[0] == 1)).is_err() {
+                            return;
+                        }
+                    }
+                    // Not shown: a hidden window exits unseen.
+                    QUIT => QUIT_ASKED.store(true, Relaxed),
+                    _ => {}
                 }
                 ctx.request_repaint();
                 // The reply tells the sender its file arrived; FlushFileBuffers waits until it has read it.
@@ -71,6 +89,24 @@ pub fn serve(pipe: File, ctx: eframe::egui::Context) -> mpsc::Receiver<Request> 
 pub fn send(path: Option<&Path>, edit: bool) -> bool {
     let Ok(path) = path.map_or(Ok(PathBuf::new()), std::path::absolute) else { return false };
     let msg: Vec<u8> = std::iter::once(edit as u16).chain(path.as_os_str().encode_wide()).flat_map(u16::to_le_bytes).collect();
+    talk(&msg).is_some()
+}
+
+/// `--quit`: the running rustview exits as its tray's "Çıkış" would, asking about unsaved edits first. True once it
+/// has exited (within a minute, time for that question) or when none runs. Never opens a window.
+pub fn quit() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    let Some(pid) = talk(&QUIT.to_le_bytes()) else { return true };
+    // Gone already, or nothing to wait on.
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return true };
+    let exited = unsafe { WaitForSingleObject(process, 60_000) } == WAIT_OBJECT_0;
+    let _ = unsafe { CloseHandle(process) };
+    exited
+}
+
+/// Writes `msg` to the running window's pipe: its process id once it confirmed, None when nobody listens or it did not.
+fn talk(msg: &[u8]) -> Option<u32> {
     for _ in 0..40 {
         match std::fs::OpenOptions::new().read(true).write(true).open(name()) {
             Ok(mut pipe) => {
@@ -79,14 +115,14 @@ pub fn send(path: Option<&Path>, edit: bool) -> bool {
                 if unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }.is_ok() {
                     let _ = unsafe { AllowSetForegroundWindow(pid) };
                 }
-                return pipe.write_all(&msg).is_ok() && pipe.read_exact(&mut [0]).is_ok();
+                return (pipe.write_all(msg).is_ok() && pipe.read_exact(&mut [0]).is_ok()).then_some(pid);
             }
             // Another file is being handed over right now.
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -97,6 +133,7 @@ mod tests {
     fn second_start_hands_over_and_first_pipe_wins() {
         let file = Path::new("klasör/fotoğraf 1.jpg");
         assert!(!send(Some(file), false), "nobody listens yet");
+        assert!(quit(), "nothing runs: nothing to wait for");
         let pipe = listen().expect("first window gets the pipe");
         assert!(listen().is_none(), "second window must not");
         let rx = serve(pipe, eframe::egui::Context::default());
@@ -107,5 +144,12 @@ mod tests {
         }
         assert!(send(None, false));
         assert_eq!(rx.recv_timeout(wait).unwrap(), (PathBuf::new(), false), "a start without a file");
+        // `--quit` asks the window that answers, and says which process to wait for; it opens nothing.
+        assert_eq!(talk(&QUIT.to_le_bytes()), Some(std::process::id()));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        assert!(quit_asked() && !quit_asked());
+        // A newer version's request: answered, otherwise ignored.
+        assert_eq!(talk(&[7, 0, b'x', 0]), Some(std::process::id()));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err() && !quit_asked());
     }
 }
