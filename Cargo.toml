@@ -1,0 +1,45 @@
+[package]
+name = "rustview"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ab_glyph = "0.2.33"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit"] }
+# Loads libmpv-2.dll on first video use (src/mpv.rs); already in the lock file.
+libloading = "0.8"
+# Already in the tree through eframe; gives the window's HWND (src/background.rs).
+raw-window-handle = "0.6"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+# The task dialog gives the unsaved-edits question its own button labels; needs the manifest from build.rs.
+rfd = { version = "0.18.0", features = ["common-controls-v6"] }
+trash = { version = "5.4", default-features = false, features = ["coinit_apartmentthreaded"] }
+# Already in the tree through `image`; used directly to decode JPEGs straight to RGBA (`jpeg` in main.rs).
+zune-jpeg = "0.5"
+# Already in the tree through `trash`.
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Renders the real UI to PNG files without a window (src/snapshots.rs).
+egui_kittest = { version = "0.38", features = ["wgpu", "eframe"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

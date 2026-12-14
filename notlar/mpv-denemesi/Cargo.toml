@@ -1,0 +1,17 @@
+[package]
+name = "mpv-spike"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Same eframe line as bakis/Cargo.toml.
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+# 0.8 is already in bakis' Cargo.lock.
+libloading = "0.8"
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = [
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

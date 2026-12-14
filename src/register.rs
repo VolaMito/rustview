@@ -1,0 +1,233 @@
+//! Per-user file association and autostart (HKCU, no admin). Windows does not let apps make themselves the default:
+//! we register, and the user confirms in Settings (`open_default_apps`); no `UserChoice` key is ever written.
+//! Tests and the bench never write the registry: every function that would is a no-op there.
+use super::EXTS;
+use super::video::VIDEO_EXTS;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Shell::{
+    ASSOCF_NONE, ASSOCSTR_PROGID, AssocQueryStringW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHDeleteKeyW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{HSTRING, PWSTR, Result, w};
+
+/// The names one version of the app registered under.
+struct Names {
+    image: &'static str,
+    video: &'static str,
+    /// `Software\Classes\Applications\<exe>`.
+    exe: &'static str,
+    /// `Software\<own>\Capabilities`, and the `RegisteredApplications` value.
+    own: &'static str,
+    value: &'static str,
+}
+
+const NAMES: Names = Names { image: "RustView.Image", video: "RustView.Video", exe: "rustview.exe", own: "RustView", value: "rustview" };
+/// What the app wrote while it was called Bakış: `unregister` removes that too.
+const OLD: Names = Names { image: "Bakis.Image", video: "Bakis.Video", exe: "bakis.exe", own: "Bakis", value: "Bakis" };
+const REGISTERED: &str = r"Software\RegisteredApplications";
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Tests and the bench must never change the user's registry or open Windows Settings.
+fn off() -> bool {
+    cfg!(test) || super::bench::on()
+}
+
+fn exe() -> Result<String> {
+    Ok(std::env::current_exe()?.display().to_string())
+}
+
+/// `"<exe>" "%1"`, or with `--edit` before the file.
+fn command(exe: &str, edit: bool) -> String {
+    format!("\"{exe}\" {}\"%1\"", if edit { "--edit " } else { "" })
+}
+
+/// The autostart command: no window, only the background process.
+fn run_command(exe: &str) -> String {
+    format!("\"{exe}\" --background")
+}
+
+fn set(key: &str, name: &str, value: &str) -> Result<()> {
+    let data: Vec<u8> = value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let mut h = HKEY::default();
+    unsafe {
+        RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(key), None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut h, None).ok()?;
+        let result = RegSetValueExW(h, &HSTRING::from(name), None, REG_SZ, Some(&data)).ok();
+        let _ = RegCloseKey(h);
+        result
+    }
+}
+
+fn get(key: &str, name: &str) -> Option<String> {
+    let mut buf = [0u16; 2048];
+    let mut bytes = size_of_val(&buf) as u32;
+    let data = Some(buf.as_mut_ptr().cast());
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), RRF_RT_REG_SZ, None, data, Some(&mut bytes)) }.ok().ok()?;
+    // `bytes` counts the terminating zero.
+    Some(String::from_utf16_lossy(&buf[..(bytes as usize / 2).saturating_sub(1)]))
+}
+
+/// Already gone counts as removed.
+fn removed(e: WIN32_ERROR) -> Result<()> {
+    if e == ERROR_FILE_NOT_FOUND { Ok(()) } else { e.ok() }
+}
+
+/// Every extension the app opens, with the ProgID it opens through.
+fn types(n: &Names) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let (image, video) = (n.image, n.video);
+    EXTS.into_iter().map(move |e| (image, e)).chain(VIDEO_EXTS.into_iter().map(move |e| (video, e)))
+}
+
+/// Everything `register` writes, as (key under HKCU, value name, data).
+fn values(exe: &str) -> Vec<(String, String, String)> {
+    let n = &NAMES;
+    let (open, icon) = (command(exe, false), format!("\"{exe}\",0"));
+    let (app, caps) = (format!(r"Software\Classes\Applications\{}", n.exe), format!(r"Software\{}\Capabilities", n.own));
+    let mut v = Vec::new();
+    let mut put = |key: &str, name: &str, data: &str| v.push((key.to_owned(), name.to_owned(), data.to_owned()));
+    for (progid, kind) in [(n.image, "Resim dosyası"), (n.video, "Video dosyası")] {
+        let key = format!(r"Software\Classes\{progid}");
+        put(&key, "", kind);
+        put(&format!(r"{key}\DefaultIcon"), "", &icon);
+        put(&format!(r"{key}\shell\open\command"), "", &open);
+    }
+    // Videos only open: there is no video editing.
+    put(&format!(r"Software\Classes\{}\shell\edit\command", n.image), "", &command(exe, true));
+    put(&app, "FriendlyAppName", "rustview");
+    put(&format!(r"{app}\shell\open\command"), "", &open);
+    put(&caps, "ApplicationName", "rustview");
+    put(&caps, "ApplicationIcon", &icon);
+    put(&caps, "ApplicationDescription", "Hızlı ve hafif fotoğraf ve video görüntüleyici, fotoğraf düzenleyici");
+    for (progid, ext) in types(n) {
+        put(&format!(r"{app}\SupportedTypes"), &format!(".{ext}"), "");
+        put(&format!(r"{caps}\FileAssociations"), &format!(".{ext}"), progid);
+        put(&format!(r"Software\Classes\.{ext}\OpenWithProgids"), progid, "");
+    }
+    put(REGISTERED, n.value, &caps);
+    v
+}
+
+pub fn register() -> Result<()> {
+    if off() {
+        return Ok(());
+    }
+    for (key, name, data) in values(&exe()?) {
+        set(&key, &name, &data)?;
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    Ok(())
+}
+
+/// Removes what `register` wrote, and what the app wrote under its old name. The `.ext\OpenWithProgids` keys stay:
+/// other apps' values live there too.
+pub fn unregister() -> Result<()> {
+    if off() {
+        return Ok(());
+    }
+    unsafe {
+        for n in [&NAMES, &OLD] {
+            let keys = [n.image, n.video].map(|p| format!(r"Software\Classes\{p}"));
+            let more = [format!(r"Software\Classes\Applications\{}", n.exe), format!(r"Software\{}\Capabilities", n.own)];
+            for key in keys.iter().chain(&more) {
+                removed(SHDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key)))?;
+            }
+            // Only if nothing else was put there: deleting a key that has subkeys fails.
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(format!(r"Software\{}", n.own)));
+            removed(RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(REGISTERED), &HSTRING::from(n.value)))?;
+            for (progid, ext) in types(n) {
+                let key = HSTRING::from(format!(r"Software\Classes\.{ext}\OpenWithProgids"));
+                removed(RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from(progid)))?;
+            }
+        }
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
+
+/// None: not registered. Some(false): registered, but for a rustview.exe somewhere else.
+pub fn registered() -> Option<bool> {
+    // Also keeps the settings page snapshot the same on every machine.
+    if off() {
+        return None;
+    }
+    get(REGISTERED, NAMES.value)?;
+    Some(get(&format!(r"Software\Classes\{}\shell\open\command", NAMES.image), "")? == command(&exe().ok()?, false))
+}
+
+/// Whether Windows opens `.ext` (without the dot) with this app now, the user's own choice included.
+pub fn is_default(ext: &str) -> bool {
+    if off() {
+        return false;
+    }
+    let Some((progid, _)) = types(&NAMES).find(|(_, e)| *e == ext) else { return false };
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    let r = unsafe { AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_PROGID, &HSTRING::from(format!(".{ext}")), None, Some(PWSTR(buf.as_mut_ptr())), &mut len) };
+    r.is_ok() && String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]).eq_ignore_ascii_case(progid)
+}
+
+/// Starts with Windows: the Run value holds this exe's `--background` command.
+pub fn autostart() -> bool {
+    !off() && exe().is_ok_and(|exe| get(RUN, NAMES.value).is_some_and(|v| v == run_command(&exe)))
+}
+
+pub fn set_autostart(on: bool) -> Result<()> {
+    if off() {
+        return Ok(());
+    }
+    if on {
+        set(RUN, NAMES.value, &run_command(&exe()?))
+    } else {
+        removed(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), &HSTRING::from(NAMES.value)) })
+    }
+}
+
+/// Windows' own default-apps page for rustview, where the user makes it the default.
+pub fn open_default_apps() {
+    if off() {
+        return;
+    }
+    unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=rustview"), None, None, SW_SHOWNORMAL) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_only_new_names_for_every_type() {
+        let exe = r"C:\Program Files\rustview\rustview.exe";
+        let v = values(exe);
+        let find = |key: &str, name: &str| v.iter().find(|(k, n, _)| k == key && n == name).map(|(_, _, d)| d.as_str());
+        assert!(v.iter().all(|(k, n, d)| !format!("{k}{n}{d}").contains("Bakis") && !k.contains("UserChoice")));
+        assert_eq!(find(r"Software\Classes\RustView.Image\shell\open\command", ""), Some(r#""C:\Program Files\rustview\rustview.exe" "%1""#));
+        assert_eq!(find(r"Software\Classes\RustView.Image\shell\edit\command", ""), Some(r#""C:\Program Files\rustview\rustview.exe" --edit "%1""#));
+        assert_eq!(find(r"Software\Classes\RustView.Video\DefaultIcon", ""), Some(r#""C:\Program Files\rustview\rustview.exe",0"#));
+        assert_eq!(find(REGISTERED, "rustview"), Some(r"Software\RustView\Capabilities"));
+        for ext in EXTS.iter().chain(&VIDEO_EXTS) {
+            let progid = find(r"Software\RustView\Capabilities\FileAssociations", &format!(".{ext}")).expect(ext);
+            assert_eq!(progid, if EXTS.contains(ext) { "RustView.Image" } else { "RustView.Video" });
+            assert!(find(&format!(r"Software\Classes\.{ext}\OpenWithProgids"), progid).is_some());
+        }
+        assert!(EXTS.contains(&"jfif"));
+    }
+
+    #[test]
+    fn old_names_are_what_bakis_wrote() {
+        let old: Vec<_> = types(&OLD).collect();
+        assert!(old.contains(&("Bakis.Image", "jpg")) && old.contains(&("Bakis.Video", "mp4")));
+        assert_eq!((OLD.exe, OLD.own, OLD.value), ("bakis.exe", "Bakis", "Bakis"));
+    }
+
+    #[test]
+    fn autostart_runs_hidden() {
+        assert_eq!(run_command(r"C:\a b\rustview.exe"), r#""C:\a b\rustview.exe" --background"#);
+    }
+
+    #[test]
+    fn tests_never_touch_the_registry() {
+        // Each would write or open something for real outside tests.
+        assert!(register().is_ok() && unregister().is_ok() && set_autostart(true).is_ok());
+        assert!(registered().is_none() && !autostart() && !is_default("jpg"));
+    }
+}
