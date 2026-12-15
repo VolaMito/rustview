@@ -58,7 +58,8 @@ if (Test-Path .env) {
 }
 git tag "v$Version"
 if ($LASTEXITCODE) { throw "v$Version etiketi oluşturulamadı (zaten var mı?)" }
-git push origin HEAD "v$Version"
+# git has no stored GitHub credentials on this PC; borrow gh's login for this one push.
+git -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin HEAD "v$Version"
 if ($LASTEXITCODE) { throw "Push başarısız" }
 # A file, not an argument: Windows PowerShell mangles quotes inside native arguments.
 $notesArgs = @('--generate-notes')
