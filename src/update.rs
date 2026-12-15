@@ -26,6 +26,10 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 /// The window closed to restart into the new exe (`restart`).
 static RESTART: AtomicBool = AtomicBool::new(false);
+/// A user-asked restart ("Yeniden başlat"): the new exe comes back with a window, not hidden in the tray.
+static RESTART_SHOWN: AtomicBool = AtomicBool::new(false);
+/// Set by the settings button, read once by `App::logic` to close and relaunch into the waiting update.
+static WANT_RESTART: AtomicBool = AtomicBool::new(false);
 /// The exe as it was named at start: renaming it to `.old` must not change what is replaced or restarted.
 static EXE_PATH: OnceLock<PathBuf> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -346,6 +350,8 @@ fn fetch(url: &str, cap: usize) -> Result<(u32, Vec<u8>), String> {
     let agent = HSTRING::from(concat!("rustview/", env!("CARGO_PKG_VERSION")));
     unsafe {
         let session = made(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0), "open")?;
+        // A stalled connection or download must not leave the check stuck on "Denetleniyor…" forever (30 s each stage).
+        let _ = WinHttpSetTimeouts(session.0, 30_000, 30_000, 30_000, 30_000);
         let connection = made(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0), "connect")?;
         let path = HSTRING::from(if path.is_empty() { "/" } else { path });
         let request = made(WinHttpOpenRequest(connection.0, w!("GET"), &path, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE), "request")?;
@@ -533,17 +539,33 @@ pub fn check_now(ctx: &egui::Context) -> bool {
     true
 }
 
-/// The window closes for this (`App::logic`); `restart` then starts the new exe.
-pub fn restart_later() {
+/// The window closes for this (`App::logic`); `restart` then starts the new exe. `shown`: come back with a window.
+pub fn restart_later(shown: bool) {
     RESTART.store(true, Relaxed);
+    RESTART_SHOWN.fetch_or(shown, Relaxed);
 }
 
-/// After the window closed for `restart_later`: the new exe starts in the background and waits for this process's pipe.
+/// The user clicked "Yeniden başlat" on the settings page.
+pub fn request_restart() {
+    WANT_RESTART.store(true, Relaxed);
+}
+
+/// True once after the button was clicked; consumed so a cancelled close (unsaved edits) does not loop.
+pub fn wants_restart() -> bool {
+    WANT_RESTART.swap(false, Relaxed)
+}
+
+/// After the window closed for `restart_later`: the new exe starts and waits for this process's pipe. A user-asked
+/// restart comes back visible; an automatic one (the window was closed to the tray) stays hidden in the background.
 pub fn restart() {
     if RESTART.load(Relaxed)
         && let Some(exe) = EXE_PATH.get()
     {
-        let _ = std::process::Command::new(exe).args(["--background", "--updated"]).spawn();
+        let mut cmd = std::process::Command::new(exe);
+        if !RESTART_SHOWN.load(Relaxed) {
+            cmd.arg("--background");
+        }
+        let _ = cmd.arg("--updated").spawn();
     }
 }
 
@@ -557,6 +579,8 @@ pub fn open_releases() {
 
 #[cfg(test)]
 pub fn pretend(s: State) {
+    // So a snapshot of the installed state shows the "Yeniden başlat" button, which `ready()` gates.
+    READY.store(s.outcome == "installed", Relaxed);
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
 }
 

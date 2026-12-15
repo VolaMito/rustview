@@ -383,7 +383,12 @@ fn settings_cards(ui: &mut egui::Ui, f: &mut Filter, s: &mut Settings, status: &
     let (state, busy) = (update::state(), update::busy());
     let result = if busy { t("Denetleniyor…").to_owned() } else { state.text().unwrap_or_else(|| t("Henüz denetlenmedi.").to_owned()) };
     f.row(ui, 6, "\u{E946}", &t!("Sürüm {}", env!("CARGO_PKG_VERSION")), &result, |ui| {
-        if ui.add_enabled(!busy, Btn::secondary("", t("Şimdi denetle"))).clicked() {
+        // A new exe is already in place: the one button that matters is to start using it.
+        if update::ready() {
+            if ui.add(Btn::primary("\u{E72C}", t("Yeniden başlat"))).clicked() {
+                update::request_restart();
+            }
+        } else if ui.add_enabled(!busy, Btn::secondary("", t("Şimdi denetle"))).clicked() {
             update::check_now(ui.ctx());
         }
         if state.available && !busy && ui.add(Btn::secondary("\u{E8A7}", t("Sürümler sayfası"))).clicked() {

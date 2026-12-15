@@ -202,6 +202,12 @@ fn settings_page() {
         (h.state_mut().page, h.state_mut().section) = (true, 6);
         saver([1280.0, 800.0], theme, 1.0)(&mut h, "09f-ayarlar-guncelleme");
     }
+    // A newer version already downloaded and in place: the one button is "Yeniden başlat", not "Şimdi denetle".
+    update::pretend(update::State { last: Some(1), available: false, outcome: "installed".to_owned(), version: "0.1.2".to_owned(), when: "15.12.2026 18:51".to_owned() });
+    let mut h = harness([1280.0, 800.0], egui::Theme::Dark, 1.0);
+    (h.state_mut().page, h.state_mut().section) = (true, 6);
+    saver([1280.0, 800.0], egui::Theme::Dark, 1.0)(&mut h, "09h-ayarlar-guncelle-hazir");
+    pretend_update();
     let mut h = harness([800.0, 520.0], egui::Theme::Dark, 1.0);
     h.state_mut().status = t("Güncelleme hazır, bir sonraki açılışta kullanılacak").to_owned();
     saver([800.0, 520.0], egui::Theme::Dark, 1.0)(&mut h, "01c-ana-sayfa-guncelleme");

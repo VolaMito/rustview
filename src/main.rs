@@ -99,7 +99,7 @@ fn main() -> eframe::Result {
         bench::start(args.get(2).map(PathBuf::from), extra.contains(&"--script"), file);
     }
     // The bench's hand-off starts like `--background` and gets its file later, from a second start.
-    let path = args.get((edit || bench) as usize).map(PathBuf::from).filter(|_| !hidden && !handoff);
+    let path = args.get((edit || bench) as usize).map(PathBuf::from).filter(|_| !hidden && !handoff && flag != Some("--updated"));
     let video = path.as_deref().is_some_and(video::is_video);
     std::panic::set_hook(Box::new(log_panic));
     // Before the Bakış folder is moved over, which brings a settings file along.
@@ -115,8 +115,9 @@ fn main() -> eframe::Result {
     }
     // Every window tries to listen, so turning "Tek pencere" on works without a restart; only the first one gets the pipe.
     let mut pipe = if bench && !handoff { None } else { instance::listen() };
-    // Started by `update::restart`: the version this one replaced is still on its way out, with the pipe.
-    let updated = hidden && args.get(1).is_some_and(|a| a == "--updated");
+    // Started by `update::restart`: the version this one replaced is still on its way out, with the pipe. A user-asked
+    // restart comes back visible (`--updated` alone); an automatic one hidden (`--background --updated`).
+    let updated = args.iter().any(|a| a == "--updated");
     for _ in 0..60 {
         if pipe.is_some() || !updated {
             break;
@@ -1510,10 +1511,12 @@ impl eframe::App for App {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // A new exe is in place: hidden (so nothing is open) this process restarts into it, a visible window says so once.
+        // A new exe is in place: hidden (nothing is open) this process restarts into it; visible, a button does, and
+        // until it is clicked the toast says so once.
         if update::ready() && self.owner && !self.quit {
-            if self.hidden {
-                update::restart_later();
+            let asked = update::wants_restart();
+            if self.hidden || asked {
+                update::restart_later(asked);
                 self.quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if !std::mem::replace(&mut self.told, true) {
