@@ -633,7 +633,7 @@ mod tests {
         for bad in ["0.1.0", "v1.2", "v1.2.3.4", "v1.2.3-beta", "v1..3", " v1.2.3", "v+1.2.3", "v99999999999999999999.0.0", "V1.2.3", ""] {
             assert_eq!(version(bad), None, "{bad}");
         }
-        assert_eq!(current(), [0, 1, 0]);
+        assert_eq!(Some(current()), version(concat!("v", env!("CARGO_PKG_VERSION"))));
     }
 
     #[test]
