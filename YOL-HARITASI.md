@@ -61,3 +61,6 @@ Ek program indirtmeyen işler (araştırma 2026-12-13; talep kanıtı yalnızca 
 - (Çözüldü, bkz. A0.5) `libmpv2` crate'inin son sürümü (bir rapor 7.0.1 / Kasım 2026, diğeri Ekim 2024 diyor); mpv 0.42 libmpv'ye D3D11 render API eklemiş. A3'ten önce küçük bir deneme ile kanıtla.
 
 - RustyFiles (v1.1–1.2, Aralık 2026): sağ tıkla dönüştürme (resim/ses/video, Windows'un kendi kodlayıcılarıyla), komut satırından `convert`, diske kaydedilen küçük resim önbelleği, aranabilir ayarlar ve "hızlı kurulum" kartı, antivirüs yanlış alarmına karşı kendi başlatıcısı ve kod imzalama, "pencere asla diski beklemez" kuralı.
+
+## Yayın
+- 2026-12-15: v0.1.0 yayınlandı (github.com/VolaMito/rustview). Sonraki sürüm: Cargo.toml sürümünü artır, commit, `.\yayinla.ps1 0.1.1 "notlar"`. İlk gerçek güncelleme denemesi 0.1.1 ile olacak (indirme, exe değişimi, yeniden başlama hiç denenmedi).
