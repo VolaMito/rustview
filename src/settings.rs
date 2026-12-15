@@ -57,6 +57,8 @@ settings! {
     maximized: bool = false;
     single_instance: bool = true;
     theme: Theme = Theme::System;
+    /// The UI language; None (written empty) follows Windows' display language.
+    language: Option<lang::Lang> = None;
     /// Photos and videos on black instead of the theme's panel color.
     black_canvas: bool = false;
     wheel_zoom: bool = true;
@@ -163,6 +165,15 @@ impl Value for Theme {
     }
 }
 
+impl Value for lang::Lang {
+    fn read(s: &str) -> Option<Self> {
+        lang::ALL.into_iter().find(|l| l.code() == s)
+    }
+    fn write(&self) -> String {
+        self.code().to_owned()
+    }
+}
+
 /// `%APPDATA%\RustView`: settings, resume positions, recent files. The bench uses its log's folder, tests none at all.
 pub fn data_dir() -> Option<PathBuf> {
     if cfg!(test) {
@@ -217,19 +228,33 @@ impl Settings {
 
 /// The pages of the settings, as the left navigation lists them.
 const SECTIONS: [(&str, &str); 7] = [
-    ("\u{E7E8}", "Çalışma şekli"),
-    ("\u{E790}", "Görünüm"),
-    ("\u{E8B7}", "Dosyalar"),
-    ("\u{E945}", "Performans"),
-    ("\u{E714}", "Video"),
-    ("\u{E71B}", "Entegrasyon"),
-    ("\u{E895}", "Güncellemeler"),
+    ("\u{E7E8}", k("Çalışma şekli")),
+    ("\u{E790}", k("Görünüm")),
+    ("\u{E8B7}", k("Dosyalar")),
+    ("\u{E945}", k("Performans")),
+    ("\u{E714}", k("Video")),
+    ("\u{E71B}", k("Entegrasyon")),
+    ("\u{E895}", k("Güncellemeler")),
 ];
 const SEARCH: &str = "\u{E721}";
 
-/// Lowercase that keeps Turkish İ/I apart, for the search box.
+/// The search box's case folding: in Turkish İ/I stay apart from i/ı; in the others accents are ignored too, so
+/// "video" finds "Vidéo".
 fn fold(s: &str) -> String {
-    s.replace('İ', "i").replace('I', "ı").to_lowercase()
+    if lang::current() == lang::Lang::Tr {
+        return s.chars().map(|c| if c == 'İ' { 'i' } else if c == 'I' { 'ı' } else { c }).collect::<String>().to_lowercase();
+    }
+    let plain = |c| match c {
+        'à' | 'á' | 'â' | 'ä' => 'a',
+        'ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'í' | 'î' | 'ï' => 'i',
+        'ñ' => 'n',
+        'ó' | 'ô' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        c => c,
+    };
+    s.to_lowercase().chars().map(plain).collect()
 }
 
 /// Which setting cards to draw: the chosen page's, or every card matching the search, under its page's name.
@@ -250,7 +275,7 @@ impl Filter {
         if !self.query.is_empty() && self.last != Some(section) {
             self.last = Some(section);
             ui.add_space(if self.shown == 0 { 0.0 } else { theme::M });
-            ui.label(RichText::new(SECTIONS[section].1).font(theme::semibold(14.0)).color(theme::pal(ui).text));
+            ui.label(RichText::new(t(SECTIONS[section].1)).font(theme::semibold(14.0)).color(theme::pal(ui).text));
         }
         self.shown += 1;
         let p = theme::pal(ui);
@@ -268,95 +293,100 @@ impl Filter {
 
 /// Every setting, each a card on its page. Every change takes effect at once.
 fn settings_cards(ui: &mut egui::Ui, f: &mut Filter, s: &mut Settings, status: &mut String) {
-    let stay = "Pencereyi kapatınca rustview gizlenip bekler, çift tıklanan fotoğraf ve video anında açılır. \
-                Beklerken yaklaşık 6 MB bellek kullanır, işlemci kullanmaz. Kapalıyken pencereyi kapatmak uygulamadan çıkar.";
-    f.toggle(ui, 0, "\u{E7E8}", &mut s.keep_running, "Arka planda çalış", stay);
+    let stay = t("Pencereyi kapatınca rustview gizlenip bekler, çift tıklanan fotoğraf ve video anında açılır. Beklerken yaklaşık 6 MB bellek kullanır, işlemci kullanmaz. Kapalıyken pencereyi kapatmak uygulamadan çıkar.");
+    f.toggle(ui, 0, "\u{E7E8}", &mut s.keep_running, t("Arka planda çalış"), stay);
     ui.add_enabled_ui(s.keep_running, |ui| {
         // The registry is the truth here, not the settings file: the user may change it elsewhere too.
         let mut start = register::autostart();
-        let why = "Oturum açılınca rustview pencere açmadan arka planda başlar, ilk dosya da anında açılır.";
-        if f.toggle(ui, 0, "\u{E770}", &mut start, "Windows ile başlat", why) {
-            report(status, register::set_autostart(start), if start { "Windows ile başlayacak." } else { "Windows ile başlamayacak." });
+        let why = t("Oturum açılınca rustview pencere açmadan arka planda başlar, ilk dosya da anında açılır.");
+        if f.toggle(ui, 0, "\u{E770}", &mut start, t("Windows ile başlat"), why) {
+            report(status, register::set_autostart(start), if start { t("Windows ile başlayacak.") } else { t("Windows ile başlamayacak.") });
         }
-        let tray = "Saatin yanındaki simgeden rustview açılır, ayarlara gidilir ya da tamamen kapatılır.";
-        f.toggle(ui, 0, "\u{E8A7}", &mut s.tray_icon, "Bildirim alanı simgesi", tray);
+        let tray = t("Saatin yanındaki simgeden rustview açılır, ayarlara gidilir ya da tamamen kapatılır.");
+        f.toggle(ui, 0, "\u{E8A7}", &mut s.tray_icon, t("Bildirim alanı simgesi"), tray);
     });
 
-    let themes = [("", "Sistem"), ("", "Koyu"), ("", "Açık")];
-    let why = "Sistem, Windows'un uygulama rengini izler.";
-    f.row(ui, 1, "\u{E790}", "Tema", why, |ui| {
+    let themes = [("", t("Sistem")), ("", t("Koyu")), ("", t("Açık"))];
+    let why = t("Sistem, Windows'un uygulama rengini izler.");
+    f.row(ui, 1, "\u{E790}", t("Tema"), why, |ui| {
         let mut i = [Theme::System, Theme::Dark, Theme::Light].iter().position(|t| *t == s.theme).unwrap_or(0);
         if theme::segmented(ui, 240.0, &themes, &mut i, false) {
             s.theme = [Theme::System, Theme::Dark, Theme::Light][i];
         }
     });
-    let black = "Fotoğraf ve videonun arkasındaki alan temadan bağımsız olarak siyah olur.";
-    f.toggle(ui, 1, "\u{E91B}", &mut s.black_canvas, "Siyah arka plan", black);
-    let wheel = "Kapalıyken tekerlek önceki ya da sonraki fotoğrafa geçer, Ctrl + tekerlek yakınlaştırır.";
-    f.toggle(ui, 1, "\u{E71E}", &mut s.wheel_zoom, "Fare tekerleği yakınlaştırır", wheel);
-    let window = "rustview bir sonraki açılışta aynı boyutta, aynı yerde ve tam boy açıksa yine tam boy açılır.";
-    f.toggle(ui, 1, "\u{E737}", &mut s.remember_window, "Pencerenin boyutunu ve yerini hatırla", window);
+    // Bilingual title: someone who picked a language they cannot read still finds the way back.
+    f.row(ui, 1, "\u{E774}", t("Dil / Language"), t("Sistem, Windows'un görüntü dilini izler."), |ui| {
+        let name = |choice: Option<lang::Lang>| choice.map_or(t("Sistem"), lang::Lang::name);
+        let button = ui.add(Btn::secondary("", name(s.language)).trail(theme::CHEVRON));
+        egui::Popup::menu(&button).show(|ui| {
+            ui.set_min_width(160.0);
+            for choice in std::iter::once(None).chain(lang::ALL.map(Some)) {
+                if theme::menu_item(ui, name(choice), Some(s.language == choice), "").clicked() {
+                    s.language = choice;
+                }
+            }
+        });
+    });
+    let black = t("Fotoğraf ve videonun arkasındaki alan temadan bağımsız olarak siyah olur.");
+    f.toggle(ui, 1, "\u{E91B}", &mut s.black_canvas, t("Siyah arka plan"), black);
+    let wheel = t("Kapalıyken tekerlek önceki ya da sonraki fotoğrafa geçer, Ctrl + tekerlek yakınlaştırır.");
+    f.toggle(ui, 1, "\u{E71E}", &mut s.wheel_zoom, t("Fare tekerleği yakınlaştırır"), wheel);
+    let window = t("rustview bir sonraki açılışta aynı boyutta, aynı yerde ve tam boy açıksa yine tam boy açılır.");
+    f.toggle(ui, 1, "\u{E737}", &mut s.remember_window, t("Pencerenin boyutunu ve yerini hatırla"), window);
 
-    let delete = "Dosya yine de Geri Dönüşüm Kutusu'na taşınır. Kaydedilmemiş düzenleme varsa her zaman sorulur.";
-    f.toggle(ui, 2, "\u{E74D}", &mut s.confirm_delete, "Silmeden önce sor", delete);
-    let quality = "JPEG olarak kaydederken kullanılır. Yüksek değer daha iyi görüntü ama daha büyük dosya demek.";
-    f.row(ui, 2, "\u{E74E}", "JPEG kalitesi", quality, |ui| {
+    let delete = t("Dosya yine de Geri Dönüşüm Kutusu'na taşınır. Kaydedilmemiş düzenleme varsa her zaman sorulur.");
+    f.toggle(ui, 2, "\u{E74D}", &mut s.confirm_delete, t("Silmeden önce sor"), delete);
+    let quality = t("JPEG olarak kaydederken kullanılır. Yüksek değer daha iyi görüntü ama daha büyük dosya demek.");
+    f.row(ui, 2, "\u{E74E}", t("JPEG kalitesi"), quality, |ui| {
         ui.add_sized([28.0, 20.0], egui::Label::new(RichText::new(s.jpeg_quality.to_string()).color(theme::pal(ui).text2)));
-        theme::slider(ui, &mut s.jpeg_quality, 50..=100, 160.0, None, true).accessible_name("JPEG kalitesi");
+        theme::slider(ui, &mut s.jpeg_quality, 50..=100, 160.0, None, true).accessible_name(t("JPEG kalitesi"));
     });
 
-    let preload = "Sonraki ve önceki fotoğraf arka planda hazırlanır, oklarla geçiş beklemeden olur. Biraz daha bellek kullanır.";
-    f.toggle(ui, 3, "\u{E945}", &mut s.preload, "Komşu fotoğrafları önceden yükle", preload);
+    let preload = t("Sonraki ve önceki fotoğraf arka planda hazırlanır, oklarla geçiş beklemeden olur. Biraz daha bellek kullanır.");
+    f.toggle(ui, 3, "\u{E945}", &mut s.preload, t("Komşu fotoğrafları önceden yükle"), preload);
 
-    let gpu = "Videoyu ekran kartı çözer, işlemci boşta kalır. Kapalıyken video biraz daha hızlı açılır ama işlemciyi daha çok kullanır.";
-    f.toggle(ui, 4, "\u{E7F4}", &mut s.video_hwdec, "GPU hızlandırma", gpu);
-    let resume = "5 dakikadan uzun bir video yeniden açıldığında bırakıldığı yerden başlar.";
-    f.toggle(ui, 4, "\u{E768}", &mut s.video_resume, "Kaldığı yerden devam et", resume);
-    let subs = "Videonun içindeki ya da yanındaki altyazı kendiliğinden açılır. Oynatırken altyazı düğmesinden değiştirilebilir.";
-    f.toggle(ui, 4, "\u{ED1E}", &mut s.video_subs, "Altyazıları göster", subs);
+    let gpu = t("Videoyu ekran kartı çözer, işlemci boşta kalır. Kapalıyken video biraz daha hızlı açılır ama işlemciyi daha çok kullanır.");
+    f.toggle(ui, 4, "\u{E7F4}", &mut s.video_hwdec, t("GPU hızlandırma"), gpu);
+    let resume = t("5 dakikadan uzun bir video yeniden açıldığında bırakıldığı yerden başlar.");
+    f.toggle(ui, 4, "\u{E768}", &mut s.video_resume, t("Kaldığı yerden devam et"), resume);
+    let subs = t("Videonun içindeki ya da yanındaki altyazı kendiliğinden açılır. Oynatırken altyazı düğmesinden değiştirilebilir.");
+    f.toggle(ui, 4, "\u{ED1E}", &mut s.video_subs, t("Altyazıları göster"), subs);
 
-    let single = "rustview açıkken çift tıklanan fotoğraf yeni pencere yerine açık pencerede gösterilir.";
-    f.toggle(ui, 5, "\u{E737}", &mut s.single_instance, "Tek pencere", single);
+    let single = t("rustview açıkken çift tıklanan fotoğraf yeni pencere yerine açık pencerede gösterilir.");
+    f.toggle(ui, 5, "\u{E737}", &mut s.single_instance, t("Tek pencere"), single);
     let registered = register::registered();
     let mut on = registered == Some(true);
     let why = match registered {
-        None => "rustview, Windows'un \"Birlikte aç\" listesinde ve varsayılan uygulamalar sayfasında yer almaz.",
-        Some(true) => "rustview fotoğraf ve video türleri için Windows'a kayıtlı. Kapatınca kayıt silinir.",
-        Some(false) => "Kayıt başka bir konumdaki rustview.exe'yi gösteriyor. Bu kopya için yeniden aç.",
+        None => t("rustview, Windows'un \"Birlikte aç\" listesinde ve varsayılan uygulamalar sayfasında yer almaz."),
+        Some(true) => t("rustview fotoğraf ve video türleri için Windows'a kayıtlı. Kapatınca kayıt silinir."),
+        Some(false) => t("Kayıt başka bir konumdaki rustview.exe'yi gösteriyor. Bu kopya için yeniden aç."),
     };
-    if f.toggle(ui, 5, "\u{E71B}", &mut on, "Varsayılan uygulama kaydı", why) {
+    if f.toggle(ui, 5, "\u{E71B}", &mut on, t("Varsayılan uygulama kaydı"), why) {
         if on {
-            report(status, register::register(), "Kaydedildi.");
+            report(status, register::register(), t("Kaydedildi."));
         } else {
-            report(status, register::unregister(), "Kayıt kaldırıldı.");
+            report(status, register::unregister(), t("Kayıt kaldırıldı."));
         }
     }
-    let make = "Windows uygulamaların kendini varsayılan yapmasına izin vermez: açılan Windows Ayarları'nda her türe tıklayıp rustview'i seç.";
-    if f.row(ui, 5, "\u{E73E}", "Varsayılan uygulama yap", make, |ui| ui.add(theme::Btn::secondary("\u{E8A7}", "Windows Ayarları")).clicked()) == Some(true) {
+    let make = t("Windows uygulamaların kendini varsayılan yapmasına izin vermez: açılan Windows Ayarları'nda her türe tıklayıp rustview'i seç.");
+    if f.row(ui, 5, "\u{E73E}", t("Varsayılan uygulama yap"), make, |ui| ui.add(theme::Btn::secondary("\u{E8A7}", t("Windows Ayarları"))).clicked()) == Some(true) {
         match registered {
             Some(true) => register::open_default_apps(),
-            _ => report(status, register::register().map(|()| register::open_default_apps()), "Kaydedildi."),
+            _ => report(status, register::register().map(|()| register::open_default_apps()), t("Kaydedildi.")),
         }
     }
-    let card = "Ana sayfada hangi türlerin rustview ile açıldığını gösterir; hepsi rustview'deyken kendiliğinden gizlenir.";
-    f.toggle(ui, 5, "\u{E80F}", &mut s.setup_card, "Hızlı kurulum kartı", card);
+    let card = t("Ana sayfada hangi türlerin rustview ile açıldığını gösterir; hepsi rustview'deyken kendiliğinden gizlenir.");
+    f.toggle(ui, 5, "\u{E80F}", &mut s.setup_card, t("Hızlı kurulum kartı"), card);
 
-    let auto = "Günde en çok bir kez GitHub'daki son sürüme bakılır. Yenisi indirilir, doğrulanır ve bir sonraki açılışta kullanılır. \
-                Kapalıyken rustview kendiliğinden internete bağlanmaz.";
-    f.toggle(ui, 6, "\u{E895}", &mut s.auto_update, "Güncellemeleri otomatik kur", auto);
+    let auto = t("Günde en çok bir kez GitHub'daki son sürüme bakılır. Yenisi indirilir, doğrulanır ve bir sonraki açılışta kullanılır. Kapalıyken rustview kendiliğinden internete bağlanmaz.");
+    f.toggle(ui, 6, "\u{E895}", &mut s.auto_update, t("Güncellemeleri otomatik kur"), auto);
     let (state, busy) = (update::state(), update::busy());
-    let result = if busy {
-        "Denetleniyor…"
-    } else if state.result.is_empty() {
-        "Henüz denetlenmedi."
-    } else {
-        state.result.as_str()
-    };
-    f.row(ui, 6, "\u{E946}", &format!("Sürüm {}", env!("CARGO_PKG_VERSION")), result, |ui| {
-        if ui.add_enabled(!busy, Btn::secondary("", "Şimdi denetle")).clicked() {
+    let result = if busy { t("Denetleniyor…").to_owned() } else { state.text().unwrap_or_else(|| t("Henüz denetlenmedi.").to_owned()) };
+    f.row(ui, 6, "\u{E946}", &t!("Sürüm {}", env!("CARGO_PKG_VERSION")), &result, |ui| {
+        if ui.add_enabled(!busy, Btn::secondary("", t("Şimdi denetle"))).clicked() {
             update::check_now(ui.ctx());
         }
-        if state.available && !busy && ui.add(Btn::secondary("\u{E8A7}", "Sürümler sayfası")).clicked() {
+        if state.available && !busy && ui.add(Btn::secondary("\u{E8A7}", t("Sürümler sayfası"))).clicked() {
             update::open_releases();
         }
     });
@@ -394,9 +424,9 @@ fn search(ui: &mut egui::Ui, query: &mut String) {
             ui.label(RichText::new(SEARCH).size(14.0).color(p.text2));
             // Room for the clear button, so nothing spills past the box.
             let width = ui.available_width() - if query.is_empty() { 0.0 } else { theme::HIT + theme::S };
-            let edit = egui::TextEdit::singleline(query).hint_text("Ayarlarda ara").frame(egui::Frame::NONE).desired_width(width).min_size(vec2(0.0, theme::HIT));
-            let resp = ui.add(edit).accessible_name("Ayarlarda ara");
-            if !query.is_empty() && theme::icon_button(ui, "\u{E711}", "Aramayı temizle") {
+            let edit = egui::TextEdit::singleline(query).hint_text(t("Ayarlarda ara")).frame(egui::Frame::NONE).desired_width(width).min_size(vec2(0.0, theme::HIT));
+            let resp = ui.add(edit).accessible_name(t("Ayarlarda ara"));
+            if !query.is_empty() && theme::icon_button(ui, "\u{E711}", t("Aramayı temizle")) {
                 query.clear();
             }
             resp.has_focus()
@@ -413,7 +443,7 @@ fn search(ui: &mut egui::Ui, query: &mut String) {
 fn report(status: &mut String, result: windows::core::Result<()>, done: &str) {
     *status = match result {
         Ok(()) => done.to_owned(),
-        Err(e) => format!("Yapılamadı: {e}"),
+        Err(e) => t!("Yapılamadı: {}", e),
     };
 }
 
@@ -432,7 +462,7 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (i, (icon, name)) in SECTIONS.iter().enumerate() {
-                    if nav_item(ui, icon, name, i == self.section && self.query.is_empty(), narrow).clicked() {
+                    if nav_item(ui, icon, t(name), i == self.section && self.query.is_empty(), narrow).clicked() {
                         (self.section, self.query) = (i, String::new());
                     }
                 }
@@ -452,14 +482,14 @@ impl App {
                             ui.add_space(theme::XL);
                             search(ui, query);
                             ui.add_space(theme::XL);
-                            let title = if query.is_empty() { SECTIONS[section].1.to_owned() } else { format!("\"{}\" için sonuçlar", query.trim()) };
+                            let title = if query.is_empty() { t(SECTIONS[section].1).to_owned() } else { t!("\"{}\" için sonuçlar", query.trim()) };
                             ui.add(egui::Label::new(RichText::new(title).font(theme::semibold(24.0)).color(p.text)).truncate());
                             ui.add_space(theme::M);
                             ui.spacing_mut().item_spacing.y = theme::XS;
                             let mut f = Filter { query: fold(query.trim()), section, last: None, shown: 0 };
                             settings_cards(ui, &mut f, s, status);
                             if f.shown == 0 {
-                                ui.label(RichText::new("Eşleşen ayar yok. Başka bir sözcük dene.").color(p.text2));
+                                ui.label(RichText::new(t("Eşleşen ayar yok. Başka bir sözcük dene.")).color(p.text2));
                             }
                             ui.add_space(theme::XL);
                         });
@@ -475,13 +505,18 @@ impl App {
             self.sync_tray(ui.ctx());
         }
         update::set_auto(self.settings.auto_update);
+        // Every text is looked up each frame, so the next frame is in the new language.
+        if self.settings.language != before.language {
+            lang::set(self.settings.language);
+            ui.ctx().request_repaint();
+        }
         if self.settings.video_hwdec != before.video_hwdec {
             self.video.send(&["set", "hwdec", if self.settings.video_hwdec { "auto-safe" } else { "no" }]);
         }
         if self.settings != before
             && let Err(e) = self.settings.save()
         {
-            self.status = format!("Ayarlar kaydedilemedi: {e}");
+            self.status = t!("Ayarlar kaydedilemedi: {}", e);
         }
     }
 }
@@ -522,6 +557,12 @@ mod tests {
         assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
         let s = Settings { theme: Theme::Light, black_canvas: true, ..Default::default() };
         assert_eq!(Settings::parse(&s.to_text()), s);
+        for language in std::iter::once(None).chain(lang::ALL.map(Some)) {
+            let s = Settings { language, ..Default::default() };
+            assert_eq!(Settings::parse(&s.to_text()), s);
+        }
+        assert!(Settings::default().to_text().contains("\nlanguage=\n"), "system is written empty");
+        assert_eq!(Settings::parse("language=xx").language, None);
     }
 
     #[test]
@@ -541,6 +582,18 @@ mod tests {
         assert!(fold("Silmeden önce sor").contains(&fold("SİL")));
         assert!(fold("Işık").contains(&fold("IŞ")) && !fold("Işık").contains(&fold("İŞ")));
         assert!(fold("JPEG kalitesi").contains("jpeg"));
+    }
+
+    #[test]
+    fn search_folds_case_and_accents_in_other_languages() {
+        lang::set(Some(lang::Lang::Fr));
+        assert!(fold("Vidéo").contains(&fold("VIDEO")) && fold("Paramètres Windows").contains(&fold("parametres w")));
+        lang::set(Some(lang::Lang::En));
+        // No Turkish dotless i: "IMAGE" finds "image".
+        assert!(fold("Black background").contains(&fold("BACK")) && fold("Image").contains(&fold("IMAGE")));
+        lang::set(Some(lang::Lang::De));
+        assert!(fold("Größe ändern").contains(&fold("ANDERN")));
+        lang::set(None);
     }
 
     #[test]

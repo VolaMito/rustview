@@ -70,7 +70,7 @@ fn make_default(status: &mut String) {
     if register::registered() != Some(true)
         && let Err(e) = register::register()
     {
-        *status = format!("Kaydedilemedi: {e}");
+        *status = t!("Kayıt yapılamadı: {}", e);
         return;
     }
     register::open_default_apps();
@@ -147,15 +147,15 @@ impl App {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new("rustview").font(theme::semibold(26.0)).color(p.text));
                                 ui.add_space(-4.0);
-                                ui.label(RichText::new("Fotoğraf ve video görüntüleyici").color(p.text2));
+                                ui.label(RichText::new(t("Fotoğraf ve video görüntüleyici")).color(p.text2));
                             });
                         },
                         |ui| {
-                            if ui.add(Btn::secondary(SETTINGS, "Ayarlar")).clicked() {
+                            if ui.add(Btn::secondary(SETTINGS, t("Ayarlar"))).clicked() {
                                 self.page = true;
                                 self.status.clear();
                             }
-                            if ui.add(Btn::primary(OPEN, "Aç")).on_hover_text("Fotoğraf ya da video aç (Ctrl+O)").clicked() {
+                            if ui.add(Btn::primary(OPEN, t("Aç"))).on_hover_text(t("Fotoğraf ya da video aç (Ctrl+O)")).clicked() {
                                 self.pick();
                             }
                         },
@@ -168,9 +168,9 @@ impl App {
                         ui.add_space(theme::XL);
                         egui::Sides::new().show(
                             ui,
-                            |ui| ui.label(RichText::new("Son açılanlar").font(theme::semibold(16.0)).color(p.text)),
+                            |ui| ui.label(RichText::new(t("Son açılanlar")).font(theme::semibold(16.0)).color(p.text)),
                             |ui| {
-                                let clear = ui.add(Btn::new(theme::Kind::Ghost, "", "Temizle")).on_hover_text("Listeyi sil (dosyalara dokunulmaz)");
+                                let clear = ui.add(Btn::new(theme::Kind::Ghost, "", t("Temizle"))).on_hover_text(t("Listeyi sil (dosyalara dokunulmaz)"));
                                 if clear.clicked() {
                                     if let Some(f) = recent_file() {
                                         let _ = std::fs::remove_file(f);
@@ -192,7 +192,7 @@ impl App {
                     }
                     ui.add_space(theme::L);
                     ui.vertical_centered(|ui| {
-                        let drop = format!("{OPEN}   Fotoğrafı ya da videoyu bu pencereye sürükleyip bırakarak da açabilirsin.");
+                        let drop = format!("{OPEN}   {}", t("Fotoğrafı ya da videoyu bu pencereye sürükleyip bırakarak da açabilirsin."));
                         ui.add(egui::Label::new(RichText::new(drop).color(p.text2).size(12.0)).wrap());
                     });
                     ui.add_space(theme::XL);
@@ -212,16 +212,16 @@ impl App {
                 |ui| {
                     // "Open with": the card is about which types open in rustview.
                     ui.label(RichText::new("\u{E7AC}").size(18.0).color(p.accent));
-                    ui.label(RichText::new("Hızlı kurulum").font(theme::semibold(16.0)).color(p.text));
+                    ui.label(RichText::new(t("Hızlı kurulum")).font(theme::semibold(16.0)).color(p.text));
                 },
                 |ui| {
-                    if icon_button(ui, CLOSE, "Kartı kapat (Ayarlar'dan yeniden açılır)") {
+                    if icon_button(ui, CLOSE, t("Kartı kapat (Ayarlar'dan yeniden açılır)")) {
                         self.settings.setup_card = false;
                         let _ = self.settings.save();
                     }
                 },
             );
-            let why = "rustview'i fotoğraf ve videoların varsayılan uygulaması yap. Yeşil olanlar zaten rustview ile açılıyor.";
+            let why = t("rustview'i fotoğraf ve videoların varsayılan uygulaması yap. Yeşil olanlar zaten rustview ile açılıyor.");
             ui.add(egui::Label::new(RichText::new(why).color(p.text2)).wrap());
             ui.add_space(theme::XS);
             ui.horizontal_wrapped(|ui| {
@@ -232,14 +232,14 @@ impl App {
             });
             ui.add_space(theme::S);
             ui.horizontal(|ui| {
-                if ui.add(Btn::primary("\u{E8A7}", "Varsayılan yap")).clicked() {
+                if ui.add(Btn::primary("\u{E8A7}", t("Varsayılan yap"))).clicked() {
                     make_default(&mut self.status);
                 }
                 ui.add_space(theme::XS);
-                ui.add(egui::Label::new(RichText::new("Açılan sayfada her türe tıklayıp rustview'i seç.").color(p.text2).size(12.0)).wrap());
+                ui.add(egui::Label::new(RichText::new(t("Açılan sayfada her türe tıklayıp rustview'i seç.")).color(p.text2).size(12.0)).wrap());
             });
             if self.first_run {
-                let why = "İlk açılış: Windows varsayılan uygulamayı yalnızca senin seçmene izin verdiği için o sayfa kendiliğinden açıldı.";
+                let why = t("İlk açılış: Windows varsayılan uygulamayı yalnızca senin seçmene izin verdiği için o sayfa kendiliğinden açıldı.");
                 ui.add(egui::Label::new(RichText::new(why).color(p.text2).size(12.0)).wrap());
             }
         });

@@ -151,11 +151,20 @@ fn options(s: &Settings) -> Vec<(&'static str, String)> {
         ("video-timing-offset", "0"),
         ("volume-max", "100"),
         ("sub-auto", "fuzzy"),
-        // Subtitles that are not UTF-8 are read as Windows Turkish (the UI language), the usual .srt encoding here.
+        // Subtitles that are not UTF-8 are read as Windows Turkish, the usual .srt encoding here; it differs from
+        // Western European (cp1252) only in letters German, Spanish and French never use.
         ("sub-codepage", "cp1254"),
-        ("slang", "tr,tur"),
     ];
     let mut o: Vec<(&str, String)> = fixed.iter().map(|&(k, v)| (k, v.to_owned())).collect();
+    // Subtitles in the UI language first.
+    let slang = match lang::current() {
+        lang::Lang::Tr => "tr,tur",
+        lang::Lang::En => "en,eng",
+        lang::Lang::De => "de,ger,deu",
+        lang::Lang::Es => "es,spa",
+        lang::Lang::Fr => "fr,fre,fra",
+    };
+    o.push(("slang", slang.to_owned()));
     o.push(("hwdec", if s.video_hwdec { "auto-safe" } else { "no" }.to_owned()));
     if !s.video_hwdec {
         // Skips the GPU interop setup (~90 ms of CUDA init in the render context).
@@ -198,7 +207,7 @@ unsafe extern "C" fn on_update(ctx: *mut c_void) {
 impl Player {
     fn new(ctx: &egui::Context, frame: &mut eframe::Frame, gp: GetProc, m: Mpv) -> Result<Player, String> {
         use glow::HasContext;
-        let gl = frame.gl().ok_or("OpenGL yok")?.clone();
+        let gl = frame.gl().ok_or(t("OpenGL yok"))?.clone();
         // shortcut: both boxes are leaked (a few bytes each time the window hides after a video); free them in `close` if that ever adds up.
         let mut init = mpv::GlInitParams { get_proc_address, ctx: Box::into_raw(Box::new(gp)).cast() };
         let mut params = [
@@ -329,17 +338,17 @@ fn events(m: Mpv, state: Arc<Mutex<State>>, ctx: egui::Context, done: mpsc::Send
                 let end = unsafe { &*(e.data as *const mpv::EventEndFile) };
                 if end.reason == mpv::END_FILE_ERROR {
                     let why = match end.error {
-                        -13 => "dosya bulunamadı, bozuk ya da okunamıyor".to_owned(),
-                        -16 => "dosyada oynatılacak görüntü ya da ses yok".to_owned(),
-                        -17 => "bu dosya biçimi tanınmadı".to_owned(),
+                        -13 => t("dosya bulunamadı, bozuk ya da okunamıyor").to_owned(),
+                        -16 => t("dosyada oynatılacak görüntü ya da ses yok").to_owned(),
+                        -17 => t("bu dosya biçimi tanınmadı").to_owned(),
                         code => mpv::err(code),
                     };
-                    s.note = Some(format!("Video açılamadı: {why}"));
+                    s.note = Some(t!("Video açılamadı: {}", why));
                     s.failed = Some(why);
                 }
             }
             mpv::EV_COMMAND_REPLY if e.reply_userdata == SHOT && e.error < 0 => {
-                s.note = Some(format!("Kare kaydedilemedi: {}", mpv::err(e.error)));
+                s.note = Some(t!("Kare kaydedilemedi: {}", mpv::err(e.error)));
             }
             mpv::EV_PROPERTY_CHANGE => unsafe {
                 let p = &*(e.data as *const mpv::EventProperty);
@@ -380,7 +389,7 @@ fn tracks(m: Mpv) -> Vec<Track> {
                 return None;
             }
             let (id, title, lang) = (get("id").parse().unwrap_or(0), get("title"), get("lang"));
-            let name = if !title.is_empty() { title } else if !lang.is_empty() { lang } else { format!("Parça {id}") };
+            let name = if !title.is_empty() { title } else if !lang.is_empty() { lang } else { t!("Parça {}", id) };
             Some(Track { id, sub: kind == "sub", name, on: get("selected") == "yes" })
         })
         .collect()
@@ -458,7 +467,7 @@ fn speed_label(speed: f64) -> String {
 /// The big round play/pause button: a light disc in a thin accent ring.
 fn play_button(ui: &mut egui::Ui, center: Pos2, playing: bool) -> egui::Response {
     let p = theme::pal(ui);
-    let (glyph, tip) = if playing { (PAUSE, "Duraklat (Boşluk)") } else { (PLAY, "Oynat (Boşluk)") };
+    let (glyph, tip) = if playing { (PAUSE, t("Duraklat (Boşluk)")) } else { (PLAY, t("Oynat (Boşluk)")) };
     let resp = ui.interact(Rect::from_center_size(center, Vec2::splat(PLAY_D)), ui.scope_id().with("play"), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     let h = ui.ctx().animate_bool_responsive(resp.id.with("hover"), resp.hovered());
@@ -573,7 +582,7 @@ impl App {
             let resume = resume_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| recall(&t, &key(&path)));
             if let Some(pos) = resume.filter(|_| self.settings.video_resume) {
                 opts += &format!(",start={pos}");
-                self.status = format!("Kaldığın yerden devam ediliyor: {}", clock(pos));
+                self.status = t!("Kaldığın yerden devam ediliyor: {}", clock(pos));
             }
             p.state.lock().unwrap_or_else(|e| e.into_inner()).loaded = false;
             (p.drawn, p.stamped) = (false, false);
@@ -687,7 +696,7 @@ impl App {
         let resp = ui.interact(end_rect.expand(4.0), ui.scope_id().with("end"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &end));
         ui.painter().text(pos2(right, y), egui::Align2::RIGHT_CENTER, &end, small, if resp.hovered() { p.accent } else { p.text });
-        if resp.on_hover_text(if total { "Kalan süreyi göster" } else { "Toplam süreyi göster" }).clicked() {
+        if resp.on_hover_text(if total { t("Kalan süreyi göster") } else { t("Toplam süreyi göster") }).clicked() {
             self.video.total = !total;
         }
         self.seek_bar(ui, Rect::from_x_y_ranges(left + cell + theme::M..=right - cell - theme::M, y - 10.0..=y + 10.0), &st);
@@ -730,12 +739,12 @@ impl App {
         let mut act = None;
         let (skip, files, repeat) = (level < 2, level < 4, level < 3);
         let many = self.files.len() > 1;
-        let lone = "Klasörde başka fotoğraf ya da video yok";
-        let back = [(skip, BACK_10, "10 sn geri (J)", Act::Back), (files, PREV_FILE, "Önceki dosya (PageUp)", Act::Prev)];
+        let lone = t("Klasörde başka fotoğraf ya da video yok");
+        let back = [(skip, BACK_10, t("10 sn geri (J)"), Act::Back), (files, PREV_FILE, t("Önceki dosya (PageUp)"), Act::Prev)];
         let ahead = [
-            (skip, FORWARD_30, "30 sn ileri (L)", Act::Forward),
-            (files, NEXT_FILE, "Sonraki dosya (PageDown)", Act::Next),
-            (repeat, REPEAT, if self.video.repeat { "Tekrarı kapat" } else { "Tekrarla" }, Act::Repeat),
+            (skip, FORWARD_30, t("30 sn ileri (L)"), Act::Forward),
+            (files, NEXT_FILE, t("Sonraki dosya (PageDown)"), Act::Next),
+            (repeat, REPEAT, if self.video.repeat { t("Tekrarı kapat") } else { t("Tekrarla") }, Act::Repeat),
         ];
         for (side, slots) in [(-1.0, &back[..]), (1.0, &ahead[..])] {
             for (i, &(_, glyph, tip, a)) in slots.iter().filter(|s| s.0).enumerate() {
@@ -757,7 +766,7 @@ impl App {
             x -= w + GAP;
             c
         };
-        let more = button(ui, next(BTN), MORE, "Diğer", SIDE, false, true).on_hover_text("Diğer");
+        let more = button(ui, next(BTN), MORE, t("Diğer"), SIDE, false, true).on_hover_text(t("Diğer"));
         if bench::wants("more") {
             egui::Popup::open_id(&ctx, egui::Popup::default_response_id(&more));
         } else if bench::wants("bars") {
@@ -775,27 +784,27 @@ impl App {
                     v.send(&["set", "speed", &SPEEDS[i].to_string()]);
                 }
             }
-            if level >= 3 && theme::menu_item(ui, "Tekrarla", Some(v.repeat), "").clicked() {
+            if level >= 3 && theme::menu_item(ui, t("Tekrarla"), Some(v.repeat), "").clicked() {
                 act = Some(Act::Repeat);
             }
-            for (label, key, a) in [("Kareyi kaydet", "S", Act::Shot), ("Videoyu döndür", "", Act::Rotate), ("Dosya konumunu aç", "", Act::Reveal)] {
+            for (label, key, a) in [(t("Kareyi kaydet"), "S", Act::Shot), (t("Videoyu döndür"), "", Act::Rotate), (t("Dosya konumunu aç"), "", Act::Reveal)] {
                 if theme::menu_item(ui, label, None, key).clicked() {
                     act = Some(a);
                 }
             }
             ui.separator();
-            if theme::menu_item(ui, "Sil", None, "Delete").clicked() {
+            if theme::menu_item(ui, t("Sil"), None, t("Delete")).clicked() {
                 act = Some(Act::Delete);
             }
         });
         let full = fullscreen(&ctx);
-        let tip = if full { "Tam ekrandan çık (F)" } else { "Tam ekran (F)" };
+        let tip = if full { t("Tam ekrandan çık (F)") } else { t("Tam ekran (F)") };
         if button(ui, next(BTN), if full { EXIT_FULLSCREEN } else { FULLSCREEN }, tip, SIDE, false, true).on_hover_text(tip).clicked() {
             toggle_fullscreen(&ctx);
         }
         if level < 1 {
             let rect = Rect::from_center_size(pos2(next(speed_w), y), vec2(speed_w, BTN));
-            let speed = ui.put(rect, Btn::new(theme::Kind::Ghost, "", &speed).size(BTN)).on_hover_text("Oynatma hızı ([ ve ])");
+            let speed = ui.put(rect, Btn::new(theme::Kind::Ghost, "", &speed).size(BTN)).on_hover_text(t("Oynatma hızı ([ ve ])"));
             egui::Popup::menu(&speed).gap(GAP).show(|ui| {
                 ui.set_min_width(120.0);
                 for s in SPEEDS {
@@ -811,12 +820,12 @@ impl App {
             if !sub && !audio {
                 continue;
             }
-            let (glyph, tip) = if sub { (SUBS, "Altyazı") } else { (AUDIO, "Ses parçası") };
+            let (glyph, tip) = if sub { (SUBS, t("Altyazı")) } else { (AUDIO, t("Ses parçası")) };
             let button = button(ui, next(BTN), glyph, tip, SIDE, false, true).on_hover_text(tip);
             egui::Popup::menu(&button).gap(GAP).show(|ui| {
                 ui.set_min_width(200.0);
                 let prop = if sub { "sid" } else { "aid" };
-                if sub && theme::menu_item(ui, "Kapalı", Some(!tracks.iter().any(|t| t.on)), "").clicked() {
+                if sub && theme::menu_item(ui, t("Kapalı"), Some(!tracks.iter().any(|t| t.on)), "").clicked() {
                     v.send(&["set", prop, "no"]);
                 }
                 for t in &tracks {
@@ -826,7 +835,7 @@ impl App {
                 }
                 if sub {
                     ui.separator();
-                    if theme::menu_item(ui, "Dosyadan ekle…", None, "").clicked() {
+                    if theme::menu_item(ui, t("Dosyadan ekle…"), None, "").clicked() {
                         act = Some(Act::AddSubs);
                     }
                 }
@@ -871,7 +880,7 @@ impl App {
         if resp.drag_stopped() || resp.clicked() {
             self.video.send(&["seek", &format!("{pos:.3}"), "absolute+exact"]);
         }
-        resp.widget_info(|| egui::WidgetInfo::slider(true, pos, "Konum"));
+        resp.widget_info(|| egui::WidgetInfo::slider(true, pos, t("Konum")));
         let h = ui.ctx().animate_bool_responsive(resp.id.with("hover"), resp.hovered() || resp.dragged());
         let (y, half) = (rect.center().y, 1.0 + h);
         let x = if dur > 0.0 { egui::remap_clamp(pos as f32, 0.0..=dur as f32, x0..=x1) } else { x0 };
@@ -898,7 +907,7 @@ impl App {
     fn volume(&mut self, ui: &mut egui::Ui, rect: Rect, st: &State) {
         let p = theme::pal(ui);
         let glyph = if st.mute || st.volume <= 0.0 { MUTE } else { VOLUME[((st.volume / 34.0) as usize).min(2)] };
-        let tip = if st.mute { "Sesi aç (M)" } else { "Sesi kapat (M)" };
+        let tip = if st.mute { t("Sesi aç (M)") } else { t("Sesi kapat (M)") };
         let resp = ui.put(rect, Btn::icon(glyph, tip).size(BTN).glyph(SIDE));
         if resp.clicked() {
             self.video.send(&["cycle", "mute"]);
@@ -928,7 +937,7 @@ impl App {
                 Frame::popup(ui.style()).inner_margin(Margin { left: 12, right: 8, top: 4, bottom: 4 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let mut vol = st.volume;
-                        if theme::slider(ui, &mut vol, 0.0..=100.0, 120.0, None, true).accessible_name("Ses düzeyi").changed() {
+                        if theme::slider(ui, &mut vol, 0.0..=100.0, 120.0, None, true).accessible_name(t("Ses düzeyi")).changed() {
                             v.set_volume(vol);
                         }
                         ui.add_sized([28.0, 24.0], egui::Label::new(RichText::new(format!("{vol:.0}")).color(p.text).size(12.0)));
@@ -939,7 +948,7 @@ impl App {
 
     /// Picks a subtitle file and turns it on.
     fn add_subtitles(&mut self) {
-        let mut dialog = rfd::FileDialog::new().add_filter("Altyazı", &["srt", "ass", "ssa", "vtt", "sub", "sup"]);
+        let mut dialog = rfd::FileDialog::new().add_filter(t("Altyazı"), &["srt", "ass", "ssa", "vtt", "sub", "sup"]);
         if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
             dialog = dialog.set_directory(dir);
         }
@@ -982,17 +991,17 @@ impl App {
                 } else if let Some(why) = &self.video.state.failed {
                     let mut c = why.chars();
                     let why: String = c.next().into_iter().flat_map(char::to_uppercase).chain(c).collect();
-                    message("Bu video açılamadı", &format!("{why}. Oklarla başka bir dosyaya geçebilir ya da yenisini açabilirsin."));
+                    message(t("Bu video açılamadı"), &t!("{}. Oklarla başka bir dosyaya geçebilir ya da yenisini açabilirsin.", why));
                 }
             }
             (None, Some(e), _) => {
-                message("Video oynatılamıyor: libmpv-2.dll yüklenemedi. Fotoğraflar çalışmaya devam eder.", e);
+                message(t("Video oynatılamıyor: libmpv-2.dll yüklenemedi. Fotoğraflar çalışmaya devam eder."), e);
             }
             // No OpenGL (the snapshot tests): a white stand-in for the frame, the hardest case for the overlays.
             _ => {
                 let frame = Rect::from_center_size(rect.center(), vec2(16.0, 9.0) * (rect.width() / 16.0).min(rect.height() / 9.0));
                 painter.rect_filled(frame, 0, Color32::from_gray(236));
-                painter.text(frame.center(), egui::Align2::CENTER_CENTER, "video karesi", FontId::proportional(16.0), theme::of(false).text2);
+                painter.text(frame.center(), egui::Align2::CENTER_CENTER, t("video karesi"), FontId::proportional(16.0), theme::of(false).text2);
             }
         }
         let ctx = ui.ctx().clone();
@@ -1058,7 +1067,7 @@ impl App {
         let out = frame_name(path, self.video.state.pos);
         if let Some(p) = &self.video.player {
             p.mpv.command_async(SHOT, &["screenshot-to-file", &out.to_string_lossy(), "subtitles"]);
-            self.status = format!("Kare kaydedildi: {}", out.file_name().unwrap_or_default().to_string_lossy());
+            self.status = t!("Kare kaydedildi: {}", out.file_name().unwrap_or_default().to_string_lossy());
         }
     }
 

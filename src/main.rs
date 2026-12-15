@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 
+// First, so its `t!` macro is there for every module below.
+#[macro_use]
+mod lang;
 mod background;
 mod bench;
 mod edit;
@@ -22,6 +25,7 @@ use eframe::egui::{
 };
 use eframe::glow;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage, imageops};
+use lang::{k, t};
 use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -58,9 +62,9 @@ const EXIT_FULLSCREEN: &str = "\u{E73F}";
 const SETTINGS: &str = "\u{E713}";
 /// Crop aspect ratios as width / height; the first two ("Serbest", "Orijinal") are worked out in `App::aspect`.
 const RATIOS: [(&str, f32); 9] = [
-    ("Serbest", 0.0),
-    ("Orijinal", 0.0),
-    ("Kare", 1.0),
+    (k("Serbest"), 0.0),
+    (k("Orijinal"), 0.0),
+    (k("Kare"), 1.0),
     ("16:9", 16.0 / 9.0),
     ("9:16", 9.0 / 16.0),
     ("4:3", 4.0 / 3.0),
@@ -104,6 +108,8 @@ fn main() -> eframe::Result {
         settings::migrate();
     }
     let mut settings = if bench { Settings::parse(&extra.join("\n")) } else { Settings::load() };
+    // Before the decoder starts: its error messages are translated on its thread.
+    lang::set(settings.language);
     if hidden && !settings.keep_running {
         return Ok(());
     }
@@ -338,7 +344,7 @@ impl Loader {
 /// for OpenGL anyway, and uploading the stand-in first shows the photo ~12 ms (12 MP) to ~30 ms (24 MP) sooner.
 fn load(path: &Path, early: bool) -> Decoded {
     // A decoder bug in one broken file must not take the app down; the panic hook still logs it.
-    let decoded = std::panic::catch_unwind(|| decode(path)).map_err(|_| "çözücü hata verdi".to_owned());
+    let decoded = std::panic::catch_unwind(|| decode(path)).map_err(|_| t("çözücü hata verdi").to_owned());
     bench::stamp("decoded");
     let img = decoded?.map_err(why)?;
     let (w, h) = img.dimensions();
@@ -348,14 +354,15 @@ fn load(path: &Path, early: bool) -> Decoded {
     Ok((img, opaque, bytes, stand_in))
 }
 
-/// Why a photo did not open, in Turkish (the decoders' own messages are English); Windows' file errors already are.
+/// Why a photo did not open, in the UI language (the decoders' own messages are English); Windows' file errors come
+/// in Windows' language.
 fn why(e: image::ImageError) -> String {
     use image::ImageError::*;
     match e {
         IoError(e) => e.to_string(),
-        Unsupported(_) => "bu dosya türü desteklenmiyor".to_owned(),
-        Limits(_) => "fotoğraf açılamayacak kadar büyük".to_owned(),
-        _ => "dosya bozuk ya da eksik".to_owned(),
+        Unsupported(_) => t("bu dosya türü desteklenmiyor").to_owned(),
+        Limits(_) => t("fotoğraf açılamayacak kadar büyük").to_owned(),
+        _ => t("dosya bozuk ya da eksik").to_owned(),
     }
 }
 
@@ -469,10 +476,11 @@ fn texture(ctx: &egui::Context, frame: &mut eframe::Frame, img: &RgbaImage, opaq
     Tex::Gl(frame.register_native_glow_texture(tex), tex)
 }
 
-/// A native Yes/No question; true only for Yes.
+/// A native Yes/No question; true only for Yes. Our own labels: Windows' would be in its language, not the app's.
 fn confirm(title: &str, text: String) -> bool {
     let dialog = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title(title).set_description(text);
-    dialog.set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes
+    let buttons = rfd::MessageButtons::OkCancelCustom(t("Evet").to_owned(), t("Hayır").to_owned());
+    dialog.set_buttons(buttons).show() == rfd::MessageDialogResult::Custom(t("Evet").to_owned())
 }
 
 fn fullscreen(ctx: &egui::Context) -> bool {
@@ -731,7 +739,7 @@ impl App {
                 Err(e) if wanted => {
                     self.want = None;
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.status = format!("\"{name}\" açılamadı: {e}");
+                    self.status = t!("\"{}\" açılamadı: {}", name, e);
                 }
                 Ok((img, opaque, bytes, stand_in))
                     if wanted || stand_in.is_none() && self.neighbors().contains(&path) && !self.cache.iter().any(|c| c.path == path) =>
@@ -790,7 +798,7 @@ impl App {
 
     fn pick(&mut self) {
         let all: Vec<&str> = EXTS.iter().chain(&video::VIDEO_EXTS).copied().collect();
-        let dialog = rfd::FileDialog::new().add_filter("Resim ve video", &all).add_filter("Resim", &EXTS).add_filter("Video", &video::VIDEO_EXTS);
+        let dialog = rfd::FileDialog::new().add_filter(t("Resim ve video"), &all).add_filter(t("Resim"), &EXTS).add_filter(t("Video"), &video::VIDEO_EXTS);
         if let Some(path) = dialog.pick_file()
             && self.leave()
         {
@@ -809,11 +817,11 @@ impl App {
         if self.undo.is_empty() {
             return true;
         }
-        let (copy, discard) = ("Kopya olarak kaydet", "Vazgeç");
-        let buttons = rfd::MessageButtons::YesNoCancelCustom(copy.to_owned(), discard.to_owned(), "İptal".to_owned());
+        let (copy, discard) = (t("Kopya olarak kaydet"), t("Vazgeç"));
+        let buttons = rfd::MessageButtons::YesNoCancelCustom(copy.to_owned(), discard.to_owned(), t("İptal").to_owned());
         let name = self.path.as_ref().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
-        let text = format!("\"{name}\" üzerindeki düzenlemeler kaydedilmedi. Vazgeçersen kaybolurlar.");
-        let dialog = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("Kaydedilmemiş değişiklik");
+        let text = t!("\"{}\" üzerindeki düzenlemeler kaydedilmedi. Vazgeçersen kaybolurlar.", name);
+        let dialog = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title(t("Kaydedilmemiş değişiklik"));
         match dialog.set_description(text).set_buttons(buttons).show() {
             rfd::MessageDialogResult::Custom(c) if c == discard => true,
             rfd::MessageDialogResult::Custom(c) if c == copy => {
@@ -910,7 +918,7 @@ impl App {
         let Some(path) = &self.path else { return };
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let mut dialog = rfd::FileDialog::new().set_file_name(format!("{stem}-düzenli.{ext}")).add_filter("Resim", &EXTS);
+        let mut dialog = rfd::FileDialog::new().set_file_name(format!("{}.{ext}", t!("{}-düzenli", stem))).add_filter(t("Resim"), &EXTS);
         if let Some(dir) = path.parent() {
             dialog = dialog.set_directory(dir);
         }
@@ -923,7 +931,7 @@ impl App {
     fn save(&mut self) {
         let Some(path) = self.path.clone() else { return };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if confirm("Kaydet", format!("\"{name}\" dosyasının üzerine yazılsın mı? Önceki hâli geri getirilemez.")) {
+        if confirm(t("Kaydet"), t!("\"{}\" dosyasının üzerine yazılsın mı? Önceki hâli geri getirilemez.", name)) {
             self.write(path);
         }
     }
@@ -946,7 +954,7 @@ impl App {
         };
         match result.and_then(|()| std::fs::rename(&tmp, &out).map_err(image::ImageError::IoError)) {
             Ok(()) => {
-                self.status = format!("Kaydedildi: {}", out.display());
+                self.status = t!("Kaydedildi: {}", out.display());
                 // A preloaded copy of the overwritten file would show the old pixels.
                 self.cache.retain(|p| p.path != out);
                 self.bytes = std::fs::metadata(&out).map_or(0, |m| m.len());
@@ -957,8 +965,8 @@ impl App {
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                let e = if let image::ImageError::Unsupported(_) = e { format!(".{ext} türü desteklenmiyor") } else { e.to_string() };
-                self.status = format!("Kaydedilemedi: {e}");
+                let e = if let image::ImageError::Unsupported(_) = e { t!(".{} türü desteklenmiyor", ext) } else { e.to_string() };
+                self.status = t!("Kaydedilemedi: {}", e);
             }
         }
     }
@@ -968,7 +976,7 @@ impl App {
         let Some(img) = &self.img else { return };
         let size = [img.width() as usize, img.height() as usize];
         ctx.copy_image(ColorImage::from_rgba_unmultiplied(size, img.as_raw()));
-        self.status = "Panoya kopyalandı".to_owned();
+        self.status = t("Panoya kopyalandı").to_owned();
     }
 
     /// Moves the file to the Recycle Bin, after asking, and shows the next image.
@@ -976,9 +984,9 @@ impl App {
         let Some(path) = self.path.clone() else { return };
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let edited = !self.undo.is_empty();
-        let lost = if edited { "\nKaydedilmemiş değişiklikler de kaybolur." } else { "" };
+        let lost = if edited { t("\nKaydedilmemiş değişiklikler de kaybolur.") } else { "" };
         // The file can come back from the Recycle Bin, unsaved edits cannot: those always ask.
-        if (self.settings.confirm_delete || edited) && !confirm("Sil", format!("\"{name}\" Geri Dönüşüm Kutusu'na taşınsın mı?{lost}")) {
+        if (self.settings.confirm_delete || edited) && !confirm(t("Sil"), t!("\"{}\" Geri Dönüşüm Kutusu'na taşınsın mı?{}", name, lost)) {
             return;
         }
         if self.on_video() && self.video.player.is_some() {
@@ -993,7 +1001,7 @@ impl App {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let shown = self.path.as_ref() == Some(&path);
         if let Err(e) = trash::delete(&path) {
-            self.status = format!("Silinemedi: {e}");
+            self.status = t!("Silinemedi: {}", e);
             // A video was stopped for this: it plays on.
             if shown && self.on_video() {
                 self.play(path);
@@ -1013,7 +1021,7 @@ impl App {
             }
         }
         if self.status.is_empty() {
-            self.status = format!("Geri Dönüşüm Kutusu'na taşındı: {name}");
+            self.status = t!("Geri Dönüşüm Kutusu'na taşındı: {}", name);
         }
     }
 
@@ -1069,7 +1077,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 2.0;
             let (undo, redo) = (!self.undo.is_empty(), !self.redo.is_empty());
             if self.panel {
-                if icon_button(ui, BACK, "Düzenlemeden çık (E)") {
+                if icon_button(ui, BACK, t("Düzenlemeden çık (E)")) {
                     self.panel = false;
                 }
                 ui.add_space(theme::S);
@@ -1077,7 +1085,7 @@ impl App {
                 ui.add_space(theme::S);
             } else {
                 // Editing is for photos only.
-                if !video && ui.add_enabled(has_img, Btn::secondary(EDIT, "Düzenle")).on_hover_text("Düzenle (E)").clicked() {
+                if !video && ui.add_enabled(has_img, Btn::secondary(EDIT, t("Düzenle"))).on_hover_text(t("Düzenle (E)")).clicked() {
                     self.panel = true;
                 }
                 if !video {
@@ -1085,36 +1093,37 @@ impl App {
                     theme::divider(ui);
                     ui.add_space(theme::S);
                 }
-                if icon_button(ui, OPEN, "Aç (Ctrl+O)") {
+                if icon_button(ui, OPEN, t("Aç (Ctrl+O)")) {
                     self.pick();
                 }
-                if has_img && icon_button(ui, ROTATE, "Sağa döndür") {
+                if has_img && icon_button(ui, ROTATE, t("Sağa döndür")) {
                     self.reshape(|img| imageops::rotate90(img));
                 }
-                if has_img && icon_button(ui, DELETE, "Geri Dönüşüm Kutusu'na taşı (Delete)") {
+                if has_img && icon_button(ui, DELETE, t("Geri Dönüşüm Kutusu'na taşı (Delete)")) {
                     self.delete();
                 }
             }
             // While editing both always show; in the viewer only once the rotate button has made an edit.
-            if (self.panel || undo) && ui.add_enabled(undo, Btn::icon(UNDO, "Geri al (Ctrl+Z)")).on_hover_text("Geri al (Ctrl+Z)").clicked() {
+            let (undo_tip, redo_tip) = (t("Geri al (Ctrl+Z)"), t("Yinele (Ctrl+Y)"));
+            if (self.panel || undo) && ui.add_enabled(undo, Btn::icon(UNDO, undo_tip)).on_hover_text(undo_tip).clicked() {
                 self.history(true);
             }
-            if (self.panel || redo) && ui.add_enabled(redo, Btn::icon(REDO, "Yinele (Ctrl+Y)")).on_hover_text("Yinele (Ctrl+Y)").clicked() {
+            if (self.panel || redo) && ui.add_enabled(redo, Btn::icon(REDO, redo_tip)).on_hover_text(redo_tip).clicked() {
                 self.history(false);
             }
             let left = ui.cursor().min.x;
             let right = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if has_img {
-                    let save = ui.add(Btn::primary(SAVE, "Kaydet").trail(theme::CHEVRON));
+                    let save = ui.add(Btn::primary(SAVE, t("Kaydet")).trail(theme::CHEVRON));
                     let modified = self.modified();
                     let choice = egui::Popup::menu(&save).show(|ui| {
                         // Wide enough that the shortcuts stand apart from the longest label.
                         ui.set_min_width(240.0);
-                        let over = ui.add_enabled_ui(modified, |ui| theme::menu_item(ui, "Kaydet (üzerine yaz)", None, ""));
+                        let over = ui.add_enabled_ui(modified, |ui| theme::menu_item(ui, t("Kaydet (üzerine yaz)"), None, ""));
                         [
-                            over.inner.on_disabled_hover_text("Değişiklik yok").clicked(),
-                            theme::menu_item(ui, "Farklı kaydet", None, "Ctrl+S").clicked(),
-                            theme::menu_item(ui, "Panoya kopyala", None, "Ctrl+C").clicked(),
+                            over.inner.on_disabled_hover_text(t("Değişiklik yok")).clicked(),
+                            theme::menu_item(ui, t("Farklı kaydet"), None, t("Ctrl+S")).clicked(),
+                            theme::menu_item(ui, t("Panoya kopyala"), None, t("Ctrl+C")).clicked(),
                         ]
                     });
                     match choice.map(|c| c.inner) {
@@ -1129,10 +1138,10 @@ impl App {
                 }
                 let full = fullscreen(&ctx);
                 // A video has its own in the control strip.
-                if !video && icon_button(ui, if full { EXIT_FULLSCREEN } else { FULLSCREEN }, "Tam ekran (F11)") {
+                if !video && icon_button(ui, if full { EXIT_FULLSCREEN } else { FULLSCREEN }, t("Tam ekran (F11)")) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
                 }
-                if !self.panel && icon_button(ui, SETTINGS, "Ayarlar") {
+                if !self.panel && icon_button(ui, SETTINGS, t("Ayarlar")) {
                     self.page = true;
                     self.status.clear();
                 }
@@ -1160,8 +1169,8 @@ impl App {
             if let (Some(img), Some(path)) = (&self.img, &self.path) {
                 let kind = path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
                 let size = match self.bytes {
-                    b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
-                    b => format!("{} KB", b.div_ceil(1024)),
+                    b if b >= 1 << 20 => t!("{} MB", format!("{:.1}", b as f64 / (1 << 20) as f64)),
+                    b => t!("{} KB", b.div_ceil(1024)),
                 };
                 let facts = format!("{kind}   ·   {} × {}   ·   {size}", img.width(), img.height());
                 ui.add(egui::Label::new(RichText::new(facts).color(p.text2).size(12.0)).truncate());
@@ -1170,7 +1179,7 @@ impl App {
                 if self.img.is_none() {
                     return;
                 }
-                if icon_button(ui, FIT, "Sığdır (F)") {
+                if icon_button(ui, FIT, t("Sığdır (F)")) {
                     self.fit = true;
                 }
                 ui.add_space(theme::XS);
@@ -1178,9 +1187,11 @@ impl App {
                 theme::inset(&p, p.control).corner_radius(theme::R_SMALL).show(ui, |ui| {
                     ui.set_height(theme::HIT);
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    for (icon, tip, factor) in [(PLUS, "Yakınlaştır", 1.25), (MINUS, "Uzaklaştır", 0.8)] {
+                    for (icon, tip, factor) in [(PLUS, t("Yakınlaştır"), 1.25), (MINUS, t("Uzaklaştır"), 0.8)] {
                         if icon == MINUS {
-                            ui.add_sized([48.0, theme::HIT], egui::Label::new(RichText::new(format!("%{:.0}", self.zoom * 100.0)).color(p.text2).size(12.0)));
+                            let (pre, post) = lang::percent();
+                            let zoom = format!("{pre}{:.0}{post}", self.zoom * 100.0);
+                            ui.add_sized([48.0, theme::HIT], egui::Label::new(RichText::new(zoom).color(p.text2).size(12.0)));
                         }
                         if icon_button(ui, icon, tip) {
                             (self.zoom, self.fit) = ((self.zoom * factor).clamp(0.02, 40.0), false);
@@ -1197,7 +1208,7 @@ impl App {
             return;
         }
         let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
-        for (x, icon, name, delta) in [(rect.left() + 36.0, PREV, "Önceki", -1), (rect.right() - 36.0, NEXT, "Sonraki", 1)] {
+        for (x, icon, name, delta) in [(rect.left() + 36.0, PREV, t("Önceki"), -1), (rect.right() - 36.0, NEXT, t("Sonraki"), 1)] {
             let near = pointer.is_some_and(|p| (p.x - x).abs() < 96.0);
             let t = ui.ctx().animate_bool_responsive(ui.scope_id().with(name), near);
             if theme::edge_button(ui, pos2(x, rect.center().y), icon, name, t).is_some_and(|r| r.clicked()) {
@@ -1506,7 +1517,7 @@ impl eframe::App for App {
                 self.quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if !std::mem::replace(&mut self.told, true) {
-                self.status = "Güncelleme hazır, bir sonraki açılışta kullanılacak".to_owned();
+                self.status = t("Güncelleme hazır, bir sonraki açılışta kullanılacak").to_owned();
             }
         }
         // Here, not in `ui`: a minimized or covered window gets no `ui`, and its close (tray "Çıkış") went through
@@ -1600,7 +1611,7 @@ impl eframe::App for App {
             return;
         }
         if std::mem::take(&mut self.updated) {
-            self.status = format!("rustview {} sürümüne güncellendi.", env!("CARGO_PKG_VERSION"));
+            self.status = t!("rustview {} sürümüne güncellendi.", env!("CARGO_PKG_VERSION"));
         }
         // The chosen theme; "Sistem" follows Windows (egui hears when it changes). The title bar follows the theme.
         let want = match self.settings.theme {
@@ -1641,11 +1652,11 @@ impl eframe::App for App {
         if self.page {
             bar("bar").show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if icon_button(ui, BACK, "Geri (Esc)") {
+                    if icon_button(ui, BACK, t("Geri (Esc)")) {
                         self.page = false;
                     }
                     ui.add_space(theme::XS);
-                    ui.label(RichText::new("Ayarlar").font(theme::semibold(14.0)).color(p.text));
+                    ui.label(RichText::new(t("Ayarlar")).font(theme::semibold(14.0)).color(p.text));
                 });
             });
             self.settings_page(ui);

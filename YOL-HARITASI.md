@@ -30,6 +30,7 @@ Uygulamanın adı 2026-12-14'e kadar "Bakış" idi (klasör hâlâ `bakis`); aş
   - [x] `--quit` (çalışan rustview'ı kaydedilmemiş düzenlemeyi sorarak kapatır), `--unregister` artık Run değerini de siler ve arka plandakini kapatır; başka konumdaki kayıt (taşınabilir → kurulu) açılışta yeni yola çevrilir (`register::heal`, geliştirici derlemesi hariç).
   - [x] Inno Setup betiği `installer\rustview.iss` (yönetici izni yok, `%LOCALAPPDATA%\Programs\rustview`, Türkçe/İngilizce, sonunda rustview açılır), `yayinla.ps1`: kurulum dosyası, `-Deneme`, `-SetupOlmadan`, düzeltmeler. README: kurulum, güncelleme, kaldırma.
   - Bilinen: ayarlar silinmeden kaldırılıp yeniden kurulursa ilk açılış sayılmaz (kayıt ve Windows ile başlat ana sayfadaki karttan / ayarlardan açılır). mpv DLL'i yalnız yeni kurulumla güncellenir.
+- [x] **Beş dil** *(bitti 2026-12-14; çevirileri anadili konuşan biri gözden geçirmedi)*: Türkçe, English, Deutsch, Español, Français. `src\lang.rs`: kaynaktaki Türkçe metin anahtar, `t("…")` / `t!("…{}", x)`, tek tablo; Ayarlar › Görünüm › "Dil / Language" (Sistem = Windows görüntü dili), anında değişir. Kurulum da beş dilde; kayıt defterine yazılan adlar İngilizce. Testler: her anahtar tabloda ve dolu, Türkçe harfli metin `t` dışında kalamaz.
 - [ ] **A3 Foto günlük kullanım:** hareketli GIF/WebP, EXIF paneli, HEIC (WIC ile), sağ tık menüsü.
 - [ ] **A4 Video cilası:** kayıpsız kesme (altyazı, Türkçe kodlama, kaldığı yerden devam ve ses parçası A2'de yapıldı).
 

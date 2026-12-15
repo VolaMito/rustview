@@ -488,7 +488,10 @@ pub fn segmented(ui: &mut Ui, width: f32, items: &[(&str, &str)], selected: &mut
         let painter = ui.painter().with_clip_rect(r.shrink(2.0));
         if stacked {
             painter.text(r.center() - vec2(0.0, 9.0), egui::Align2::CENTER_CENTER, *icon, FontId::proportional(18.0), fg);
-            painter.text(r.center() + vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, *label, FontId::proportional(12.0), fg);
+            // A long translation ("Zuschneiden") gets a smaller font rather than being cut off.
+            let width = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), fg).size().x;
+            let size = (12.0 * (r.width() - 6.0) / width).clamp(9.5, 12.0);
+            painter.text(r.center() + vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, *label, FontId::proportional(size), fg);
         } else {
             let text = if icon.is_empty() { label.to_string() } else { format!("{icon}  {label}") };
             painter.text(r.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(13.0), fg);
@@ -612,8 +615,7 @@ pub fn toast(ctx: &egui::Context, text: &str, age: f64, life: f64, lift: f32) {
     let p = of(ctx.theme() == egui::Theme::Dark);
     let fade = ctx.global_style().animation_time as f64;
     let alpha = if fade > 0.0 { (age / fade).min((life - age) / (2.0 * fade)).clamp(0.0, 1.0) as f32 } else { 1.0 };
-    let failed = ["madı", "medi"].iter().any(|w| text.contains(w));
-    let (icon, color) = if failed { ("\u{E783}", p.danger) } else { ("\u{E946}", p.accent) };
+    let (icon, color) = if crate::lang::failed(text) { ("\u{E783}", p.danger) } else { ("\u{E946}", p.accent) };
     egui::Area::new(egui::Id::unique("toast"))
         .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -lift))
         .order(egui::Order::Foreground)

@@ -37,7 +37,25 @@ pub struct State {
     pub last: Option<u64>,
     /// A newer version that could not be installed here (the folder is not writable): the page links to it.
     pub available: bool,
-    pub result: String,
+    /// How the last check ended ("current", "installed", "available" or "failed"), the version it found and when,
+    /// as local time: kept apart, so the page words them in the language of the moment.
+    pub outcome: String,
+    pub version: String,
+    pub when: String,
+}
+
+impl State {
+    /// The last check's result for the settings page; None before the first one.
+    pub fn text(&self) -> Option<String> {
+        Some(match self.outcome.as_str() {
+            "current" => t!("Son denetim {}: güncel.", self.when),
+            "installed" => t!("Son denetim {}: {} kuruldu, bir sonraki açılışta kullanılacak.", self.when, self.version),
+            "available" => t!("Son denetim {}: {} çıktı; bu klasöre yazılamadığı için kendiliğinden kurulamıyor.", self.when, self.version),
+            "failed" => t!("Son denetim {}: denetlenemedi, yarın yeniden denenecek.", self.when),
+            // Also a file from before this format, whose third line was the Turkish sentence.
+            _ => return None,
+        })
+    }
 }
 
 fn off() -> bool {
@@ -68,13 +86,15 @@ fn load() -> State {
     let text = state_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     let mut lines = text.lines();
     let last = lines.next().and_then(|l| l.trim().parse().ok());
-    State { last, available: lines.next() == Some("1"), result: lines.next().unwrap_or_default().to_owned() }
+    let available = lines.next() == Some("1");
+    let mut next = || lines.next().unwrap_or_default().to_owned();
+    State { last, available, outcome: next(), version: next(), when: next() }
 }
 
 fn save(s: &State) {
     if let Some(file) = state_file() {
         let _ = file.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(file, format!("{}\n{}\n{}\n", s.last.unwrap_or(0), s.available as u8, s.result));
+        let _ = std::fs::write(file, format!("{}\n{}\n{}\n{}\n{}\n", s.last.unwrap_or(0), s.available as u8, s.outcome, s.version, s.when));
     }
 }
 
@@ -437,18 +457,18 @@ fn check(ctx: &egui::Context) {
     ctx.request_repaint();
     let exe = EXE_PATH.get_or_init(|| std::env::current_exe().unwrap_or_default());
     let outcome = run(&get, exe, current());
-    let (result, available) = match &outcome {
-        Ok(Outcome::Current) => ("güncel.".to_owned(), false),
-        Ok(Outcome::Installed(tag)) => (format!("{} kuruldu, bir sonraki açılışta kullanılacak.", &tag[1..]), false),
-        Ok(Outcome::Available(tag)) => (format!("{} çıktı; bu klasöre yazılamadığı için kendiliğinden kurulamıyor.", &tag[1..]), true),
+    let (result, tag) = match &outcome {
+        Ok(Outcome::Current) => ("current", ""),
+        Ok(Outcome::Installed(tag)) => ("installed", &tag[1..]),
+        Ok(Outcome::Available(tag)) => ("available", &tag[1..]),
         Err(e) => {
             log(&format!("update: {e}"));
-            ("denetlenemedi, yarın yeniden denenecek.".to_owned(), false)
+            ("failed", "")
         }
     };
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let when = format!("{}.{:02}.{} {:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute);
-    let s = State { last: Some(now()), available, result: format!("Son denetim {when}: {result}") };
+    let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let when = format!("{}.{:02}.{} {:02}:{:02}", time.wDay, time.wMonth, time.wYear, time.wHour, time.wMinute);
+    let s = State { last: Some(now()), available: result == "available", outcome: result.to_owned(), version: tag.to_owned(), when };
     save(&s);
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
     READY.store(matches!(outcome, Ok(Outcome::Installed(_))), Relaxed);
@@ -661,6 +681,19 @@ mod tests {
         ] {
             assert!(!landed_ok(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn last_check_is_worded_when_shown() {
+        let s = |outcome: &str| State { outcome: outcome.into(), version: "0.2.0".into(), when: "14.12.2026 10:30".into(), ..Default::default() };
+        let text = "Son denetim 14.12.2026 10:30: 0.2.0 çıktı; bu klasöre yazılamadığı için kendiliğinden kurulamıyor.";
+        assert_eq!(s("available").text().as_deref(), Some(text));
+        crate::lang::set(Some(crate::lang::Lang::En));
+        assert_eq!(s("current").text().as_deref(), Some("Last checked 14.12.2026 10:30: up to date."));
+        crate::lang::set(None);
+        // The file before this format kept the Turkish sentence in that line.
+        assert_eq!(s("Son denetim 13.12.2026 09:00: güncel.").text(), None);
+        assert_eq!(State::default().text(), None);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Draws the real UI into PNG files under `target\snapshots`, without a window, for people and agents to look at.
 //! Always overwritten and never compared, so another GPU's pixels cannot fail the tests.
-//! Regenerate with `cargo test --release snapshots`. Names: `<screen>-<koyu|acik>-<width>x<height>[-1.5x].png`.
+//! Regenerate with `cargo test --release snapshots`. Names: `<screen>[-<en|de|es|fr>]-<koyu|acik>-<width>x<height>[-1.5x].png`,
+//! no language part for Turkish.
 use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
 use image::Rgba;
@@ -44,9 +45,10 @@ fn saver(size: [f32; 2], theme: egui::Theme, scale: f32) -> impl Fn(&mut Harness
     std::fs::create_dir_all(&dir).unwrap();
     let mode = if theme == egui::Theme::Dark { "koyu" } else { "acik" };
     let tail = if scale == 1.0 { String::new() } else { format!("-{scale}x") };
+    let language = if lang::current() == lang::Lang::Tr { String::new() } else { format!("-{}", lang::current().code()) };
     move |h: &mut Harness<App>, name: &str| {
         h.run();
-        let file = dir.join(format!("{name}-{mode}-{}x{}{tail}.png", size[0], size[1]));
+        let file = dir.join(format!("{name}{language}-{mode}-{}x{}{tail}.png", size[0], size[1]));
         h.render().unwrap().save(&file).unwrap();
     }
 }
@@ -74,7 +76,9 @@ fn snap(size: [f32; 2], theme: egui::Theme) {
     home(&mut h);
     shot(&mut h, "01-ana-sayfa-kurulum");
     (h.state_mut().first_run, h.state_mut().settings.setup_card) = (false, false);
-    h.state_mut().status = "Kaydedilemedi: Erişim engellendi. (os error 5)".to_owned();
+    // Windows' own part of the message comes in Windows' language.
+    let denied = if lang::current() == lang::Lang::Tr { "Erişim engellendi. (os error 5)" } else { "Access is denied. (os error 5)" };
+    h.state_mut().status = t!("Kaydedilemedi: {}", denied);
     shot(&mut h, "01b-ana-sayfa-bildirim");
     h.state_mut().status.clear();
     h.state_mut().settings.setup_card = true;
@@ -82,7 +86,7 @@ fn snap(size: [f32; 2], theme: egui::Theme) {
     shot(&mut h, "02-foto");
     // The pointer near the right edge brings the "next" button; a status message shows as a toast.
     h.hover_at(pos2(size[0] - 40.0, size[1] / 2.0));
-    h.state_mut().status = "Panoya kopyalandı".to_owned();
+    h.state_mut().status = t("Panoya kopyalandı").to_owned();
     shot(&mut h, "02b-foto-ok-bildirim");
     h.state_mut().status.clear();
     h.hover_at(pos2(size[0] / 2.0, 20.0));
@@ -109,7 +113,7 @@ fn snap(size: [f32; 2], theme: egui::Theme) {
     shot(&mut h, "09d-ayarlar-arama");
     (h.state_mut().query, h.state_mut().section, h.state_mut().page) = (String::new(), 0, false);
     h.run();
-    h.get_by_label("Kaydet").click();
+    h.get_by_label(t("Kaydet")).click();
     shot(&mut h, "10-kaydet-menu");
     h.key_press(Key::Escape);
 
@@ -117,7 +121,7 @@ fn snap(size: [f32; 2], theme: egui::Theme) {
     shot(&mut h, "11-video");
     h.state_mut().video.state.paused = true;
     h.state_mut().status.clear();
-    h.get_by_label("Altyazı").click();
+    h.get_by_label(t("Altyazı")).click();
     shot(&mut h, "12-video-altyazi");
     h.key_press(Key::Escape);
     if let Some(speed) = h.query_by_label("1,25×") {
@@ -128,10 +132,10 @@ fn snap(size: [f32; 2], theme: egui::Theme) {
     // Hovering the seek bar shows the time under the pointer.
     h.hover_at(pos2(size[0] * 0.3, size[1] - video::BOTTOM_H + 20.0));
     shot(&mut h, "14-video-sarma");
-    h.get_by_label("Sesi kapat (M)").hover();
+    h.get_by_label(t("Sesi kapat (M)")).hover();
     shot(&mut h, "15-video-ses");
     h.hover_at(pos2(size[0] / 2.0, size[1] / 2.0));
-    h.get_by_label("Diğer").click();
+    h.get_by_label(t("Diğer")).click();
     shot(&mut h, "16-video-diger");
     h.key_press(Key::Escape);
 }
@@ -142,7 +146,7 @@ fn video(h: &mut Harness<App>) {
     let app = h.state_mut();
     app.files = vec![PathBuf::from("a.mp4"), path.clone(), PathBuf::from("z.jpg")];
     (app.img, app.tex, app.path, app.panel) = (None, None, Some(path), false);
-    app.status = "Kare kaydedildi: Yaz tatili 2026 - deniz kenarında uzun bir akşam yürüyüşü 1.02.03.png".to_owned();
+    app.status = t!("Kare kaydedildi: {}", "Yaz tatili 2026 - deniz kenarında uzun bir akşam yürüyüşü 1.02.03.png");
     let track = |id, sub, name: &str, on| video::Track { id, sub, name: name.to_owned(), on };
     app.video.state = video::State {
         pos: 3723.0,
@@ -162,7 +166,7 @@ fn narrow(theme: egui::Theme) {
         video(&mut h);
         h.state_mut().status.clear();
         saver(size, theme, 1.0)(&mut h, "11-video");
-        h.get_by_label("Diğer").click();
+        h.get_by_label(t("Diğer")).click();
         saver(size, theme, 1.0)(&mut h, "16-video-diger");
     }
 }
@@ -192,16 +196,60 @@ fn settings_page() {
     (h.state_mut().page, h.state_mut().section) = (true, 4);
     saver([640.0, 520.0], egui::Theme::Light, 1.0)(&mut h, "09e-ayarlar-dar");
     // Updates: a newer version this folder cannot take, so the releases page link shows too.
-    let result = "Son denetim 14.12.2026 10:30: 0.2.0 çıktı; bu klasöre yazılamadığı için kendiliğinden kurulamıyor.".to_owned();
-    update::pretend(update::State { last: Some(1), available: true, result });
+    pretend_update();
     for theme in [egui::Theme::Dark, egui::Theme::Light] {
         let mut h = harness([1280.0, 800.0], theme, 1.0);
         (h.state_mut().page, h.state_mut().section) = (true, 6);
         saver([1280.0, 800.0], theme, 1.0)(&mut h, "09f-ayarlar-guncelleme");
     }
     let mut h = harness([800.0, 520.0], egui::Theme::Dark, 1.0);
-    h.state_mut().status = "Güncelleme hazır, bir sonraki açılışta kullanılacak".to_owned();
+    h.state_mut().status = t("Güncelleme hazır, bir sonraki açılışta kullanılacak").to_owned();
     saver([800.0, 520.0], egui::Theme::Dark, 1.0)(&mut h, "01c-ana-sayfa-guncelleme");
+    // The language menu, "Sistem" chosen.
+    let mut h = harness([1280.0, 800.0], egui::Theme::Dark, 1.0);
+    (h.state_mut().page, h.state_mut().section) = (true, 1);
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, t("Sistem")).click();
+    saver([1280.0, 800.0], egui::Theme::Dark, 1.0)(&mut h, "09g-ayarlar-dil");
+}
+
+/// Updates: a newer version this folder cannot take, so the releases page link shows too.
+fn pretend_update() {
+    let (outcome, version, when) = ("available".to_owned(), "0.2.0".to_owned(), "14.12.2026 10:30".to_owned());
+    update::pretend(update::State { last: Some(1), available: true, outcome, version, when });
+}
+
+/// The other languages, dark: every screen at 1280×800 and, for the longest (German, French), at 800×520 too; every
+/// settings page, the language menu open, and the update toast.
+fn languages() {
+    pretend_update();
+    for l in [lang::Lang::En, lang::Lang::De, lang::Lang::Es, lang::Lang::Fr] {
+        lang::set(Some(l));
+        let sizes: &[[f32; 2]] = if matches!(l, lang::Lang::De | lang::Lang::Fr) { &[[1280.0, 800.0], [800.0, 520.0]] } else { &[[1280.0, 800.0]] };
+        for &size in sizes {
+            snap(size, egui::Theme::Dark);
+            let mut h = harness(size, egui::Theme::Dark, 1.0);
+            let shot = saver(size, egui::Theme::Dark, 1.0);
+            h.state_mut().page = true;
+            for section in 2..=6 {
+                h.state_mut().section = section;
+                shot(&mut h, &format!("09-ayarlar-{section}"));
+            }
+            h.state_mut().section = 1;
+            h.state_mut().settings.language = Some(l);
+            h.run();
+            h.get_by_role_and_label(egui::Role::Button, l.name()).click();
+            shot(&mut h, "09g-ayarlar-dil");
+            h.key_press(Key::Escape);
+            (h.state_mut().page, h.state_mut().status) = (false, t("Güncelleme hazır, bir sonraki açılışta kullanılacak").to_owned());
+            shot(&mut h, "01c-ana-sayfa-guncelleme");
+        }
+        // Narrower than 720: the settings menu folds to icons.
+        let mut h = harness([640.0, 520.0], egui::Theme::Dark, 1.0);
+        (h.state_mut().page, h.state_mut().section) = (true, 4);
+        saver([640.0, 520.0], egui::Theme::Dark, 1.0)(&mut h, "09e-ayarlar-dar");
+    }
+    lang::set(None);
 }
 
 /// Every Segoe Fluent Icons glyph the UI uses, with its code point: a missing one shows as an empty box.
@@ -209,7 +257,7 @@ fn icons() {
     const USED: &str = "E70F E7AD E74D E72B E7A7 E7A6 E74E E7A8 E706 E790 E7B3 E710 E738 E76B E76C E8E5 E8D2 E91B E9A6 E740 E73F E713 \
                         E73E E70D E7E8 E8B7 E945 E714 E71B E721 E770 E8A7 E71E E737 E7F4 E768 E769 E767 E74F ED1E E8D6 E80F E711 EA3A \
                         E80A E783 E946 E892 E893 ED3C ED3D E8EE E8ED E8B1 E993 E994 E995 E7F0 E712 EC4A E916 E7AC E90F E8FB E722 \
-                        E838 E8DA E7C3 E9D9 E895";
+                        E838 E8DA E7C3 E9D9 E895 E774";
     let mut h = Harness::builder().with_size([900.0, 520.0]).with_context_setup(|ctx| theme::setup(ctx)).wgpu().build_ui(|ui| {
         Frame::new().fill(theme::of(true).window).inner_margin(Margin::same(12)).show(ui, |ui| {
             ui.set_min_size(vec2(876.0, 496.0));
@@ -228,6 +276,10 @@ fn icons() {
             ui.add_space(12.0);
             ui.label(RichText::new("Çalışma şekli · ĞğİıÖöŞşÜüÇç · Görünüm · Işık").font(theme::semibold(20.0)));
             ui.label("Çalışma şekli · ĞğİıÖöŞşÜüÇç · Görünüm · Işık");
+            // The other languages' letters and marks, the no-break space between brackets.
+            let more = "äöüß ÄÖÜ áéíóúñü ¿¡ ÁÉÍÓÚÑ àâçéèêëîïôùûÿœ ÀÂÇÉÈÊ « » „ “ ’ … [\u{a0}] 58\u{a0}%";
+            ui.label(RichText::new(more).font(theme::semibold(20.0)));
+            ui.label(more);
         });
     });
     h.run();
@@ -245,4 +297,5 @@ fn snapshots() {
         narrow(theme);
     }
     settings_page();
+    languages();
 }

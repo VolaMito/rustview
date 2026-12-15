@@ -1,4 +1,5 @@
 //! Pure image operations: no UI, so they can be tested.
+use crate::lang::k;
 use ab_glyph::{Font, FontVec, ScaleFont, point};
 use image::{Rgba, RgbaImage, imageops};
 use std::sync::OnceLock;
@@ -53,9 +54,9 @@ impl Adjust {
     }
 }
 
-const FILTERS: [&str; 9] = ["Canlı", "Sıcak", "Soğuk", "Siyah Beyaz", "Sepya", "Soluk", "Dramatik", "Mat", "Altın"];
+const FILTERS: [&str; 9] = [k("Canlı"), k("Sıcak"), k("Soğuk"), k("Siyah Beyaz"), k("Sepya"), k("Soluk"), k("Dramatik"), k("Mat"), k("Altın")];
 
-/// Display names (Turkish) of the ready-made looks, in the order `apply_filter` indexes them.
+/// Names of the ready-made looks (translation keys), in the order `apply_filter` indexes them.
 pub fn filter_names() -> &'static [&'static str] {
     &FILTERS
 }

@@ -3,6 +3,7 @@
 ; The app does the rest on its own first start (no settings file yet): registers the file types, runs in the
 ; background, starts with Windows and opens Windows' Default apps page. None of that is repeated here, and no
 ; UserChoice or policy is ever written. Saved as UTF-8 with BOM, so Inno reads the Turkish text right.
+; The French messages follow Inno's own French.isl: plain spaces before ? and straight apostrophes.
 
 #ifndef AppVersion
   #error Pass the version: ISCC /DAppVersion=1.2.3 rustview.iss
@@ -41,14 +42,26 @@ RestartApplications=no
 [Languages]
 Name: "tr"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "de"; MessagesFile: "compiler:Languages\German.isl"
+Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
 
 [CustomMessages]
 tr.LaunchApp=rustview'ı başlat
 en.LaunchApp=Start rustview
+de.LaunchApp=rustview starten
+es.LaunchApp=Iniciar rustview
+fr.LaunchApp=Démarrer rustview
 tr.StillOpen=rustview hâlâ açık, kaydedilmemiş bir düzenleme olabilir. rustview'ı kapatıp kurulumu yeniden başlat.
 en.StillOpen=rustview is still open, maybe with unsaved edits. Close rustview and run setup again.
+de.StillOpen=rustview ist noch geöffnet, eventuell mit nicht gespeicherten Änderungen. rustview schließen und Setup erneut ausführen.
+es.StillOpen=rustview sigue abierto, quizá con cambios sin guardar. Cierra rustview y vuelve a ejecutar el instalador.
+fr.StillOpen=rustview est toujours ouvert, peut-être avec des modifications non enregistrées. Fermez rustview et relancez l'installation.
 tr.DeleteSettings=rustview'ın ayarları ve son açılan dosyalar listesi de silinsin mi?
 en.DeleteSettings=Also delete rustview's settings and its list of recent files?
+de.DeleteSettings=Auch die Einstellungen von rustview und die Liste der zuletzt geöffneten Dateien löschen?
+es.DeleteSettings=¿Eliminar también la configuración de rustview y su lista de archivos recientes?
+fr.DeleteSettings=Supprimer aussi les paramètres de rustview et sa liste de fichiers récents ?
 
 [InstallDelete]
 ; Left by the in-app updater.

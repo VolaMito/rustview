@@ -17,7 +17,7 @@ pub enum Action {
 }
 
 /// What the menu shows, in order; the ids are positions + 1, 0 being a separator.
-const MENU: [(usize, PCWSTR); 4] = [(1, w!("Aç")), (2, w!("Ayarlar")), (0, PCWSTR::null()), (3, w!("Çıkış"))];
+const MENU: [(usize, &str); 4] = [(1, k("Aç")), (2, k("Ayarlar")), (0, ""), (3, k("Çıkış"))];
 const ACTIONS: [Action; 3] = [Action::Open, Action::Settings, Action::Quit];
 const CALLBACK: u32 = WM_APP + 1;
 /// NIN_SELECT with the NINF_KEY bit: the icon chosen with the keyboard.
@@ -95,8 +95,10 @@ unsafe fn add(h: HWND) {
 unsafe fn menu(h: HWND, wp: WPARAM) -> Option<Action> {
     unsafe {
         let m = CreatePopupMenu().ok()?;
+        // Made at each click, so it is in the language chosen since.
         for (id, text) in MENU {
-            let _ = AppendMenuW(m, if id == 0 { MF_SEPARATOR } else { MF_STRING }, id, text);
+            let text = windows::core::HSTRING::from(t(text));
+            let _ = AppendMenuW(m, if id == 0 { MF_SEPARATOR } else { MF_STRING }, id, if id == 0 { PCWSTR::null() } else { PCWSTR(text.as_ptr()) });
         }
         let _ = SetMenuDefaultItem(m, 1, 0);
         // Without this the menu stays open when the user clicks elsewhere.

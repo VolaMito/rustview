@@ -85,7 +85,8 @@ fn values(exe: &str) -> Vec<(String, String, String)> {
     let (app, caps) = (format!(r"Software\Classes\Applications\{}", n.exe), format!(r"Software\{}\Capabilities", n.own));
     let mut v = Vec::new();
     let mut put = |key: &str, name: &str, data: &str| v.push((key.to_owned(), name.to_owned(), data.to_owned()));
-    for (progid, kind) in [(n.image, "Resim dosyası"), (n.video, "Video dosyası")] {
+    // English whatever the UI language: written once, shown by Explorer long after the language may have changed.
+    for (progid, kind) in [(n.image, "Image file"), (n.video, "Video file")] {
         let key = format!(r"Software\Classes\{progid}");
         put(&key, "", kind);
         put(&format!(r"{key}\DefaultIcon"), "", &icon);
@@ -97,7 +98,7 @@ fn values(exe: &str) -> Vec<(String, String, String)> {
     put(&format!(r"{app}\shell\open\command"), "", &open);
     put(&caps, "ApplicationName", "rustview");
     put(&caps, "ApplicationIcon", &icon);
-    put(&caps, "ApplicationDescription", "Hızlı ve hafif fotoğraf ve video görüntüleyici, fotoğraf düzenleyici");
+    put(&caps, "ApplicationDescription", "Fast, light photo and video viewer and photo editor");
     for (progid, ext) in types(n) {
         put(&format!(r"{app}\SupportedTypes"), &format!(".{ext}"), "");
         put(&format!(r"{caps}\FileAssociations"), &format!(".{ext}"), progid);

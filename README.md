@@ -8,6 +8,7 @@ A fast, light photo viewer and editor and video player for Windows 11, written i
 - **Photos:** crop, straighten, rotate, resize, light and color, filters, sharpen, blur and mosaic, text and picture overlays, undo and redo.
 - **Video:** plays anything mpv plays, with GPU decoding, subtitles (Turkish code pages included), audio tracks, speed, frame grab, and resume where you left off.
 - **Fits Windows 11:** dark and light theme, your accent color, a tray icon, optional start with Windows.
+- **Languages:** English, Deutsch, Español, Français and Türkçe; it follows the Windows display language, or pick one in Settings → Appearance.
 
 ## Install
 
@@ -23,7 +24,7 @@ The exe is not code-signed, so SmartScreen or an antivirus may warn. The source 
 
 Once a day at most, rustview asks GitHub for the latest release. If it is newer, it downloads the new `rustview.exe`, checks it against the release's `SHA256SUMS.txt`, and puts it in place of the old one; the new version runs from the next start (while rustview waits hidden in the background, it restarts into it at once). Nothing else is sent: no personal data, no usage statistics. The video library (`libmpv-2.dll`) is only updated by a new setup.
 
-To turn this off: Settings → Güncellemeler → "Güncellemeleri otomatik kur". rustview then never goes online by itself; "Şimdi denetle" still checks when you ask. A copy in a folder it cannot write to (for example under Program Files) only tells you that an update exists and links to the releases page.
+To turn this off: Settings → Updates → "Install updates automatically". rustview then never goes online by itself; "Check now" still checks when you ask. A copy in a folder it cannot write to (for example under Program Files) only tells you that an update exists and links to the releases page.
 
 The checksum comes from the same release as the exe: it catches a download that was damaged or cut short, not a release someone else published with access to the GitHub account.
 
