@@ -59,8 +59,12 @@ if (Test-Path .env) {
 git tag "v$Version"
 if ($LASTEXITCODE) { throw "v$Version etiketi oluşturulamadı (zaten var mı?)" }
 # git has no stored GitHub credentials on this PC; borrow gh's login for this one push.
-git -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin HEAD "v$Version"
-if ($LASTEXITCODE) { throw "Push başarısız" }
+# git writes its progress to stderr, which 'Stop' would turn into an error; the exit code decides.
+$ErrorActionPreference = 'Continue'
+git -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin HEAD "v$Version" 2>&1 | Out-Host
+$pushed = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($pushed) { throw "Push başarısız" }
 # A file, not an argument: Windows PowerShell mangles quotes inside native arguments.
 $notesArgs = @('--generate-notes')
 if ($Notes) {
