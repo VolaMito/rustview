@@ -22,7 +22,7 @@ if (-not $SetupOlmadan) {
     if (-not $iscc) { throw "Inno Setup bulunamadı (ISCC.exe). Kurmak için: winget install JRSoftware.InnoSetup   Kurulum dosyası olmadan yayınlamak için: -SetupOlmadan" }
 }
 
-cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul && cargo test --release && cargo build --release'
+cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul && (cargo test --release && cargo build --release) 2>&1'
 if ($LASTEXITCODE) { throw "Derleme ya da testler başarısız" }
 if (-not (Test-Path target\release\libmpv-2.dll)) { throw "target\release\libmpv-2.dll yok: vendor\libmpv-2.dll'i koyup yeniden derle" }
 # A version bump changes Cargo.lock during the build; the tag must point at a commit that has it.
