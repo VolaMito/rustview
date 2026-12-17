@@ -20,6 +20,7 @@ mod tools;
 mod tray;
 mod update;
 mod video;
+mod wic;
 
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, FontId, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -34,8 +35,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use theme::{Btn, icon_button};
 
-/// What the decoders really open (the format is read from the content); also what `register` claims.
-const EXTS: [&str; 7] = ["jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp"];
+/// What the decoders really open (the format is read from the content); also what `register` claims. The last four
+/// open through Windows' own decoders (`wic::EXTS`) and cannot be saved to.
+const EXTS: [&str; 11] = ["jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "heic", "heif", "hif", "avif"];
 /// Memory the undo history may use; the latest step is kept even past it.
 const UNDO_BYTES: usize = 256 << 20;
 /// How long a status message stays on screen, in seconds.
@@ -411,9 +413,10 @@ impl Loader {
 /// for OpenGL anyway, and uploading the stand-in first shows the photo ~12 ms (12 MP) to ~30 ms (24 MP) sooner.
 fn load(path: &Path, early: bool) -> Decoded {
     // A decoder bug in one broken file must not take the app down; the panic hook still logs it.
-    let decoded = std::panic::catch_unwind(|| decode(path)).map_err(|_| t("çözücü hata verdi").to_owned());
+    // HEIC and the like by their extension, so no other type ever touches COM.
+    let decoded = std::panic::catch_unwind(|| if wic::wanted(path) { wic::decode(path) } else { decode(path).map_err(why) });
     bench::stamp("decoded");
-    let img = decoded?.map_err(why)?;
+    let img = decoded.map_err(|_| t("çözücü hata verdi").to_owned())??;
     let (w, h) = img.dimensions();
     let side = w.max(h);
     let stand_in = (early && side > STAND_IN).then(|| imageops::thumbnail(&img, w * STAND_IN / side, h * STAND_IN / side));
@@ -1162,9 +1165,11 @@ impl App {
 
     fn save_as(&mut self) {
         let Some(path) = &self.path else { return };
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        // HEIC and the like are only read: their copy is a JPEG.
+        let ext = if wic::wanted(path) { "jpg" } else { path.extension().and_then(|e| e.to_str()).unwrap_or("png") };
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let mut dialog = rfd::FileDialog::new().set_file_name(format!("{}.{ext}", t!("{}-düzenli", stem))).add_filter(t("Resim"), &EXTS);
+        let writable: Vec<&str> = EXTS.into_iter().filter(|e| !wic::EXTS.contains(e)).collect();
+        let mut dialog = rfd::FileDialog::new().set_file_name(format!("{}.{ext}", t!("{}-düzenli", stem))).add_filter(t("Resim"), &writable);
         if let Some(dir) = path.parent() {
             dialog = dialog.set_directory(dir);
         }
@@ -1176,6 +1181,10 @@ impl App {
     /// Overwrites the opened file, after asking.
     fn save(&mut self) {
         let Some(path) = self.path.clone() else { return };
+        // Not a type we can write: the edits go to a copy instead of a save that would fail.
+        if wic::wanted(&path) {
+            return self.save_as();
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         // Its frames may still be decoding: a still file's `anim` ends within a frame of being shown.
         let animated = if self.anim.as_ref().is_some_and(|a| a.path == path) { t("\nBu hareketli bir resim: kaydedince yalnız ilk kare kalır.") } else { "" };

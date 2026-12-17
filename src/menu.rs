@@ -207,5 +207,6 @@ mod tests {
         assert!(wallpaper_as_is(Path::new(r"C:\a\b.JPG"), false) && wallpaper_as_is(Path::new("b.png"), false) && wallpaper_as_is(Path::new("b.bmp"), false));
         assert!(!wallpaper_as_is(Path::new("b.jpg"), true), "edited: the copy shows the edits");
         assert!(!wallpaper_as_is(Path::new("b.webp"), false) && !wallpaper_as_is(Path::new("b.gif"), false) && !wallpaper_as_is(Path::new("b"), false));
+        assert!(!wallpaper_as_is(Path::new("b.HEIC"), false) && !wallpaper_as_is(Path::new("b.avif"), false), "a PNG copy");
     }
 }

@@ -241,7 +241,7 @@ mod tests {
             assert_eq!(progid, if EXTS.contains(ext) { "RustView.Image" } else { "RustView.Video" });
             assert!(find(&format!(r"Software\Classes\.{ext}\OpenWithProgids"), progid).is_some());
         }
-        assert!(EXTS.contains(&"jfif"));
+        assert!(["jfif", "heic", "heif", "hif", "avif"].iter().all(|e| EXTS.contains(e)));
     }
 
     #[test]
