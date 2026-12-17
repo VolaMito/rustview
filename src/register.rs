@@ -183,16 +183,20 @@ pub fn set_autostart(on: bool) -> Result<()> {
     }
 }
 
-/// Another copy of rustview.exe registered last and is gone since (say a portable one, deleted after installing):
-/// this one takes its place, for the file types and for autostart. Only what is there already is rewritten; a
-/// developer build never does this.
+/// Another copy of rustview.exe registered last: this one takes its place, for the file types and for autostart, when
+/// that copy is gone or this is the installed one (the setup takes over from a portable copy). Only what is there
+/// already is rewritten; a developer build never does this.
 pub fn heal() {
     let Ok(exe) = exe() else { return };
-    if off() || super::update::dev(std::path::Path::new(&exe)) {
+    let path = std::path::Path::new(&exe);
+    if off() || super::update::dev(path) {
         return;
     }
+    // Where installer\rustview.iss installs (DefaultDirName).
+    let installed = std::env::var_os("LOCALAPPDATA")
+        .is_some_and(|d| path.parent().is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(std::path::Path::new(&d).join(r"Programs\rustview"))));
     let open = get(REGISTERED, NAMES.value).and_then(|_| get(&format!(r"Software\Classes\{}\shell\open\command", NAMES.image), ""));
-    let (files, run) = stale(open.as_deref(), get(RUN, NAMES.value).as_deref(), &exe, |p| p.exists());
+    let (files, run) = stale(open.as_deref(), get(RUN, NAMES.value).as_deref(), &exe, installed, |p| p.exists());
     if files {
         let _ = register();
     }
@@ -202,10 +206,11 @@ pub fn heal() {
 }
 
 /// Whether the stored open command (None: not registered) and Run value (None: no autostart) point elsewhere than
-/// `exe`, to an exe that no longer `exists`: a copy run once from Downloads or a zip must not take the registration.
-fn stale(open: Option<&str>, run: Option<&str>, exe: &str, exists: impl Fn(&std::path::Path) -> bool) -> (bool, bool) {
+/// `exe`, and `exe` may take them: it is the `installed` copy or theirs no longer `exists`. A copy run once from
+/// Downloads or a zip must not take the registration of one that is still there.
+fn stale(open: Option<&str>, run: Option<&str>, exe: &str, installed: bool, exists: impl Fn(&std::path::Path) -> bool) -> (bool, bool) {
     // `"C:\…\rustview.exe" …`; anything else is not what we write, so it is rewritten.
-    let gone = |cmd: &str| cmd.strip_prefix('"').and_then(|c| c.split('"').next()).is_none_or(|p| !exists(std::path::Path::new(p)));
+    let gone = |cmd: &str| installed || cmd.strip_prefix('"').and_then(|c| c.split('"').next()).is_none_or(|p| !exists(std::path::Path::new(p)));
     (open.is_some_and(|o| o != command(exe, false) && gone(o)), run.is_some_and(|r| r != run_command(exe) && gone(r)))
 }
 
@@ -256,12 +261,16 @@ mod tests {
         let (portable, installed) = (r"D:\Araçlar\rustview\rustview.exe", r"C:\Users\a\AppData\Local\Programs\rustview\rustview.exe");
         let (open, run) = (command(portable, false), run_command(portable));
         let portable_gone = |p: &std::path::Path| p != std::path::Path::new(portable);
-        assert_eq!(stale(Some(&open), Some(&run), installed, portable_gone), (true, true));
-        assert_eq!(stale(Some(&open), Some(&run), installed, |_| true), (false, false), "the other copy still exists");
-        assert_eq!(stale(Some(&open), Some(&run), portable, portable_gone), (false, false));
-        assert_eq!(stale(None, None, installed, portable_gone), (false, false), "turned off stays off");
-        assert_eq!(stale(Some(&command(installed, false)), Some(&run), installed, portable_gone), (false, true));
-        assert_eq!(stale(Some("rustview.exe %1"), None, installed, |_| true), (true, false), "not ours: rewritten");
+        let stray = r"C:\Users\a\Downloads\rustview.exe";
+        // A stray copy takes over only from one that is gone.
+        assert_eq!(stale(Some(&open), Some(&run), stray, false, portable_gone), (true, true));
+        assert_eq!(stale(Some(&open), Some(&run), stray, false, |_| true), (false, false), "the other copy still exists");
+        // The installed copy takes over from a portable one that is still there (README's promise).
+        assert_eq!(stale(Some(&open), Some(&run), installed, true, |_| true), (true, true));
+        assert_eq!(stale(Some(&open), Some(&run), portable, false, portable_gone), (false, false));
+        assert_eq!(stale(None, None, installed, true, portable_gone), (false, false), "turned off stays off");
+        assert_eq!(stale(Some(&command(installed, false)), Some(&run), installed, true, |_| true), (false, true));
+        assert_eq!(stale(Some("rustview.exe %1"), None, stray, false, |_| true), (true, false), "not ours: rewritten");
         heal();
     }
 
