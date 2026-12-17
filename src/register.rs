@@ -112,7 +112,7 @@ pub fn register() -> Result<()> {
     if off() {
         return Ok(());
     }
-    let result = write_all(&values(&exe()?), set);
+    let (_, result) = write_all(&values(&exe()?), set);
     if let Err(e) = &result {
         super::log(&format!("register: {e}"));
     }
@@ -121,18 +121,23 @@ pub fn register() -> Result<()> {
     result
 }
 
-/// Writes every value, past any that fails (one value another program locked must not cost all the rest); the
-/// first failure, with its key, is the result.
-fn write_all(values: &[(String, String, String)], mut set: impl FnMut(&str, &str, &str) -> Result<()>) -> Result<()> {
-    let mut first = Ok(());
+/// Writes every value, past any that fails (one value another program locked must not cost all the rest). Whether
+/// any was written, and the first failure, with its key.
+fn write_all(values: &[(String, String, String)], mut set: impl FnMut(&str, &str, &str) -> Result<()>) -> (bool, Result<()>) {
+    let (mut wrote, mut first) = (false, Ok(()));
     for (key, name, data) in values {
-        if let Err(e) = set(key, name, data)
-            && first.is_ok()
-        {
-            first = Err(windows::core::Error::new(e.code(), format!(r"{key}\{name}: {}", e.message())));
+        match set(key, name, data) {
+            Ok(()) => wrote = true,
+            Err(e) if first.is_ok() => first = Err(windows::core::Error::new(e.code(), format!(r"{key}\{name}: {}", e.message()))),
+            Err(_) => {}
         }
     }
-    first
+    (wrote, first)
+}
+
+/// The values `register` writes that `read` does not show as written already.
+fn differing(exe: &str, read: impl Fn(&str, &str) -> Option<String>) -> Vec<(String, String, String)> {
+    values(exe).into_iter().filter(|(key, name, data)| read(key, name).is_none_or(|v| !v.eq_ignore_ascii_case(data))).collect()
 }
 
 /// Removes what `register` wrote, and what the app wrote under its old name. The `.ext\OpenWithProgids` keys stay:
@@ -214,7 +219,15 @@ pub fn heal() {
     let open = get(REGISTERED, NAMES.value).and_then(|_| get(&format!(r"Software\Classes\{}\shell\open\command", NAMES.image), ""));
     let (files, run) = stale(open.as_deref(), get(RUN, NAMES.value).as_deref(), &exe, installed, |p| p.exists());
     if files || outdated(open.as_deref(), &exe, get) {
-        let _ = register();
+        // Only what differs, and Explorer told only when something was written: a value that keeps failing must not
+        // refresh every icon at every start.
+        let (wrote, result) = write_all(&differing(&exe, get), set);
+        if let Err(e) = &result {
+            super::log(&format!("heal: {e}"));
+        }
+        if wrote {
+            unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+        }
     }
     if run {
         let _ = set_autostart(true);
@@ -224,8 +237,7 @@ pub fn heal() {
 /// Registered to this `exe` (the stored open command), but some value `register` writes is missing or different, as
 /// after an update that opens new types: written again. Not registered stays so.
 fn outdated(open: Option<&str>, exe: &str, read: impl Fn(&str, &str) -> Option<String>) -> bool {
-    open.is_some_and(|o| o.eq_ignore_ascii_case(&command(exe, false)))
-        && values(exe).iter().any(|(key, name, data)| read(key, name).is_none_or(|v| !v.eq_ignore_ascii_case(data)))
+    open.is_some_and(|o| o.eq_ignore_ascii_case(&command(exe, false))) && !differing(exe, read).is_empty()
 }
 
 /// Whether the stored open command (None: not registered) and Run value (None: no autostart) point elsewhere than
@@ -319,14 +331,28 @@ mod tests {
         use windows::Win32::Foundation::E_ACCESSDENIED;
         let all = values(r"C:\a\rustview.exe");
         let mut written = 0;
-        let r = write_all(&all, |key, name, _| {
+        let (wrote, r) = write_all(&all, |key, name, _| {
             written += 1;
             if key.contains("FileAssociations") || name == "FriendlyAppName" { Err(E_ACCESSDENIED.into()) } else { Ok(()) }
         });
-        assert_eq!(written, all.len(), "every value tried");
+        assert_eq!((written, wrote), (all.len(), true), "every value tried");
         let e = r.unwrap_err();
         assert!(e.code() == E_ACCESSDENIED && e.message().contains("FriendlyAppName"), "the first failure: {}", e.message());
-        assert!(write_all(&all, |_, _, _| Ok(())).is_ok());
+        assert_eq!(write_all(&all, |_, _, _| Ok(())).0, true);
+    }
+
+    #[test]
+    fn a_value_that_keeps_failing_is_not_announced_at_every_start() {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        let exe = r"C:\a\rustview.exe";
+        // Everything written but one value another program holds.
+        let stored: Vec<_> = values(exe).into_iter().filter(|(_, n, _)| n != "FriendlyAppName").collect();
+        let read = |k: &str, n: &str| stored.iter().find(|(sk, sn, _)| sk == k && sn == n).map(|(_, _, d)| d.clone());
+        let todo = differing(exe, read);
+        assert_eq!(todo.len(), 1, "only what differs is written again");
+        let (wrote, r) = write_all(&todo, |_, _, _| Err(E_ACCESSDENIED.into()));
+        assert!(!wrote && r.is_err(), "nothing written: Explorer is not told");
+        assert!(write_all(&todo, |_, _, _| Ok(())).0);
     }
 
     #[test]

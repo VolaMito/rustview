@@ -77,11 +77,11 @@ impl<'a> Tiff<'a> {
         (!s.is_empty()).then_some(s)
     }
 
-    /// A SHORT or LONG value.
+    /// A SHORT or LONG value, or an IFD offset (type 13, which some writers use for the GPS and Exif pointers).
     fn int(&self, e: &Entry) -> Option<usize> {
         match e.kind {
             3 => self.num(e.at, 2),
-            4 => self.num(e.at, 4),
+            4 | 13 => self.num(e.at, 4),
             _ => None,
         }
     }
@@ -126,29 +126,37 @@ pub fn drop_thumbnail(exif: &mut [u8]) -> Option<()> {
 
 /// Removes where the photo was taken: the GPS directory's entry count, entries and their values are zeroed. IFD0 keeps
 /// its pointer, now to an empty directory, which every reader takes as valid (a zero offset would point at the
-/// header). Camera and date stay. None when the block is not readable that far.
+/// header). Camera and date stay. None when the block is not readable that far, or the place cannot be wiped for sure
+/// (a GPS pointer that cannot be read, a GPS directory over the header or IFD0): then the copy keeps no EXIF at all.
 pub fn drop_gps(exif: &mut [u8]) -> Option<()> {
     let (ifd0, link, wipe) = {
         let t = Tiff::new(exif)?;
         let ifd0 = t.ifd0()?;
         let link = t.link(ifd0)?;
-        let Some(gps) = t.entries(ifd0).iter().find(|e| e.tag == 0x8825).and_then(|e| t.int(e)) else { return Some(()) };
+        // Looked for in the raw entries: `entries` skips one whose value it cannot place, which is no proof of no GPS.
+        if !(0..t.num(ifd0, 2)?).any(|i| t.num(ifd0 + 2 + 12 * i, 2) == Some(0x8825)) {
+            return Some(());
+        }
+        let gps = t.entries(ifd0).iter().find(|e| e.tag == 0x8825).and_then(|e| t.int(e))?;
         let end = t.link(gps)?.min(exif.len());
         let mut wipe: Vec<_> = t.entries(gps).iter().filter(|e| e.len > 4).map(|e| e.at..e.at + e.len).collect();
         wipe.push(gps.min(end)..end);
         (ifd0, link, wipe)
     };
-    wipe_outside(exif, wipe, ifd0..link + 4);
-    Some(())
+    wipe_outside(exif, wipe, ifd0..link + 4).then_some(())
 }
 
 /// Zeroes the ranges, all within `exif`, except any that overlaps the header or IFD0 (`ifd0`, its link included): a
-/// crafted offset there would wipe the block's own structure. IFD0 may sit anywhere, the end of the block too.
-fn wipe_outside(exif: &mut [u8], ranges: Vec<std::ops::Range<usize>>, ifd0: std::ops::Range<usize>) {
+/// crafted offset there would wipe the block's own structure. IFD0 may sit anywhere, the end of the block too. False
+/// when one was left.
+fn wipe_outside(exif: &mut [u8], ranges: Vec<std::ops::Range<usize>>, ifd0: std::ops::Range<usize>) -> bool {
     let overlaps = |r: &std::ops::Range<usize>, k: &std::ops::Range<usize>| r.start < k.end && k.start < r.end;
+    let (n, mut wiped) = (ranges.len(), 0);
     for range in ranges.into_iter().filter(|r| !overlaps(r, &(0..8)) && !overlaps(r, &ifd0)) {
         exif[range].fill(0);
+        wiped += 1;
     }
+    wiped == n
 }
 
 /// What the info panel shows from EXIF, already worded where the wording is not the UI language's.
@@ -425,10 +433,36 @@ mod tests {
         let copy = plain.clone();
         assert!(drop_gps(&mut plain).is_some() && plain == copy);
         assert!(drop_gps(&mut b"Exif\0\0".to_vec()).is_none());
-        // A GPS pointer at the header: left alone.
-        let mut evil = block(true, &[vec![(0x8825, 4, 1, 0u32.to_le_bytes().to_vec())]]);
-        drop_gps(&mut evil).unwrap();
-        assert!(evil.starts_with(b"II*\0\x08\0\0\0"));
+        // A GPS pointer at the header or at IFD0: left alone, and None, so the copy keeps no EXIF at all.
+        for at in [0u32, 8] {
+            let mut evil = block(true, &[vec![(0x010F, 2, 4, b"Abc\0".to_vec()), (0x8825, 4, 1, at.to_le_bytes().to_vec())]]);
+            assert!(drop_gps(&mut evil).is_none(), "{at}");
+            assert!(evil.starts_with(b"II*\0\x08\0\0\0") && read(&evil).camera.as_deref() == Some("Abc"), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_gps_pointer_of_another_type_is_wiped_or_refused() {
+        // Rewrites the type and count of IFD0's GPS pointer.
+        let retype = |kind: u16, count: u32| {
+            let mut b = camera(true);
+            let e = {
+                let t = Tiff::new(&b).unwrap();
+                (0..t.num(8, 2).unwrap()).map(|i| 10 + 12 * i).find(|&e| t.num(e, 2) == Some(0x8825)).unwrap()
+            };
+            b[e + 2..e + 8].copy_from_slice(&[kind.to_le_bytes().as_slice(), &count.to_le_bytes()].concat());
+            b
+        };
+        // Type 13 (IFD) is a pointer like LONG: the place is found and wiped.
+        let mut b = retype(13, 1);
+        assert!(read(&b).gps.is_some());
+        drop_gps(&mut b).unwrap();
+        assert_eq!(read(&b).gps, None);
+        assert!(!b.windows(8).any(|w| w == rationals(true, &[(151, 1)]).as_slice()));
+        // Not a pointer (UNDEFINED), or a count that puts it outside the block: the tag is there, so None.
+        for (kind, count) in [(7, 4), (4, 0x4000_0000)] {
+            assert!(drop_gps(&mut retype(kind, count)).is_none(), "{kind} {count}");
+        }
     }
 
     #[test]

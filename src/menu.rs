@@ -153,7 +153,7 @@ impl App {
             let photo = [(Pick::Copy, t("Kopyala"), t("Ctrl+C"))];
             let both = [(Pick::Path, t("Yolu kopyala"), ""), (Pick::Reveal, t("Klasörde göster"), "")];
             let more = [
-                (Pick::SaveAs, t("Farklı kaydet"), t("Ctrl+S")),
+                (Pick::SaveAs, t("Farklı kaydet…"), t("Ctrl+S")),
                 (Pick::SaveNoGps, t("Konumsuz kopya kaydet…"), ""),
                 (Pick::Print, t("Yazdır"), t("Ctrl+P")),
                 (Pick::Left, t("Sola döndür"), ""),
@@ -161,16 +161,15 @@ impl App {
                 (Pick::Wallpaper, t("Duvar kâğıdı yap"), ""),
                 (Pick::Info, t("Bilgi"), "I"),
             ];
-            // While writing a click does nothing (see `save_cut`).
-            let cut = match &self.video.cutting {
-                Some(c) if c.writing.load(Relaxed) => t("Kesit yazılıyor…"),
-                Some(_) => t("Kesiti iptal et"),
-                None => t("Kesiti kaydet"),
-            };
+            // While writing the row is disabled: the write cannot be stopped (see `save_cut`).
+            let writing = self.video.cutting.as_ref().is_some_and(|c| c.writing.load(Relaxed));
+            let cut = if writing { t("Kesit yazılıyor…") } else if self.video.cutting.is_some() { t("Kesiti iptal et") } else { t("Kesiti kaydet") };
             let clip = [(Pick::Shot, t("Kareyi kaydet"), "S"), (Pick::Cut, cut, "")];
             let items: Vec<_> = if video { [&clip[..], &both].concat() } else { [&photo[..], &both, &more].concat() };
             for (p, label, key) in items {
-                if theme::menu_item(ui, label, None, key).clicked() {
+                if writing && matches!(p, Pick::Cut) {
+                    ui.add_enabled_ui(false, |ui| theme::menu_item(ui, label, None, key));
+                } else if theme::menu_item(ui, label, None, key).clicked() {
                     pick = Some(p);
                 }
             }
@@ -214,8 +213,7 @@ impl App {
         self.apply_look();
         let Some(img) = &self.img else { return };
         let (img, out, ctx, turn) = (img.clone(), settings::data_dir().map(|d| d.join("duvar.jpg")), ctx.clone(), next_turn());
-        let (tx, rx) = mpsc::channel();
-        self.news = Some(rx);
+        let tx = self.news.0.clone();
         std::thread::spawn(move || {
             let set = || -> Result<bool, String> {
                 use image::buffer::ConvertBuffer;
@@ -268,17 +266,23 @@ impl App {
         if cfg!(test) || bench::on() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.news = Some(rx);
-        let ctx = ctx.clone();
+        let (tx, ctx) = (self.news.0.clone(), ctx.clone());
         std::thread::spawn(move || unsafe {
             use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-            use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+            use windows::Win32::UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL};
             // The shell's verbs may use COM; it asks for an apartment-threaded caller.
             let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            let r = ShellExecuteW(None, windows::core::w!("print"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);
-            // ShellExecute's old contract: 32 and below is an error code.
-            if r.0 as isize <= 32 {
+            let file = HSTRING::from(path.as_os_str());
+            // NOASYNC: this thread ends right after, so the shell must finish handing over before the call returns.
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOASYNC,
+                lpVerb: windows::core::w!("print"),
+                lpFile: windows::core::PCWSTR(file.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            if ShellExecuteExW(&mut info).is_err() {
                 let _ = tx.send(t("Yazdırılamadı").to_owned());
                 ctx.request_repaint();
             }
@@ -300,7 +304,7 @@ mod tests {
         app.undo.push(RgbaImage::new(4, 4));
         app.print(&egui::Context::default());
         assert_eq!(app.status, t("Önce kaydet: kaydedilmemiş düzenlemeler yazdırılmaz"));
-        assert!(app.news.is_none(), "nothing sent to the shell");
+        assert!(app.news.1.try_recv().is_err(), "nothing sent to the shell");
     }
 
     #[test]

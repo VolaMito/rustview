@@ -327,21 +327,41 @@ fn details(path: &Path) -> (Option<String>, Option<exif::Facts>) {
     if wic::heif(&head) {
         return (modified, None);
     }
-    let whole = head.len() < cut as usize;
+    let more = head.len() == cut as usize && segments_past(&head);
     let raw = std::panic::catch_unwind(|| {
         let from_head = || ImageReader::new(std::io::Cursor::new(head)).with_guessed_format().ok()?.into_decoder().ok()?.exif_metadata().ok().flatten();
         let from_head = if jpeg { from_head() } else { None };
-        // Not in the first 256 KiB (a large APP segment before it): the whole file, unless that was the whole file.
-        from_head.or_else(|| if jpeg && whole { None } else { decoder(path)?.exif_metadata().ok().flatten() })
+        // Not in the first 256 KiB: the whole file only when its header segments go on past them (large APP blocks).
+        from_head.or_else(|| if jpeg && !more { None } else { decoder(path)?.exif_metadata().ok().flatten() })
     })
     .ok()
     .flatten();
     (modified, Some(raw.map(|e| exif::read(&e)).unwrap_or_default()))
 }
 
+/// Whether a JPEG's header segments, walked from the start of `head`, run past its end: EXIF may come later. Not once
+/// a frame (SOF) or the scan (SOS) starts, which no EXIF follows.
+fn segments_past(head: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(&[0xFF, marker]) = head.get(at..at + 2) {
+        match marker {
+            0xDA | 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return false,
+            // Fill before a marker.
+            0xFF => at += 1,
+            _ => match head.get(at + 2..at + 4) {
+                Some(len) => at += 2 + u16::from_be_bytes([len[0], len[1]]) as usize,
+                None => return true,
+            },
+        }
+    }
+    // Out of bytes mid-marker, not at a stray byte (a broken file).
+    at + 2 > head.len()
+}
+
 /// A file size as the bottom strip and the info panel show it.
 fn size_text(bytes: u64) -> String {
     match bytes {
+        b if b >= 1 << 30 => t!("{} GB", format!("{:.1}", b as f64 / (1 << 30) as f64)),
         b if b >= 1 << 20 => t!("{} MB", format!("{:.1}", b as f64 / (1 << 20) as f64)),
         b => t!("{} KB", b.div_ceil(1024)),
     }
@@ -847,8 +867,8 @@ struct App {
     /// filled in by their own thread (`menu::details_panel`).
     details: bool,
     facts: Option<(PathBuf, Arc<OnceLock<(Option<String>, Option<exif::Facts>)>>)>,
-    /// How setting the wallpaper or printing went, from its thread.
-    news: Option<mpsc::Receiver<String>>,
+    /// How setting the wallpaper or printing went: their threads send on a clone of the sender.
+    news: (mpsc::Sender<String>, mpsc::Receiver<String>),
     /// While the right-click menu is open: the file shown when it opened.
     menu_for: Option<Option<PathBuf>>,
 }
@@ -918,7 +938,7 @@ impl App {
             told: false,
             details: false,
             facts: None,
-            news: None,
+            news: mpsc::channel(),
             menu_for: None,
         }
     }
@@ -1441,7 +1461,7 @@ impl App {
                         let over = ui.add_enabled_ui(modified, |ui| theme::menu_item(ui, t("Kaydet (üzerine yaz)"), None, ""));
                         [
                             over.inner.on_disabled_hover_text(t("Değişiklik yok")).clicked(),
-                            theme::menu_item(ui, t("Farklı kaydet"), None, t("Ctrl+S")).clicked(),
+                            theme::menu_item(ui, t("Farklı kaydet…"), None, t("Ctrl+S")).clicked(),
                             theme::menu_item(ui, t("Panoya kopyala"), None, t("Ctrl+C")).clicked(),
                         ]
                     });
@@ -1904,8 +1924,9 @@ impl eframe::App for App {
         }
         self.poll(&ctx, frame);
         self.animate(&ctx, frame);
-        if let Some(said) = self.news.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            (self.status, self.news) = (said, None);
+        // The toast shows one message: the latest.
+        if let Some(said) = self.news.1.try_iter().last() {
+            self.status = said;
         }
         if std::mem::take(&mut self.start_hidden) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -2216,6 +2237,14 @@ mod tests {
             let f = facts(name);
             assert_eq!((f.gps.is_some(), f.camera.as_deref()), (!no_gps, Some("Abc")), "{name}");
         }
+        // A GPS pointer that cannot be read (UNDEFINED): the copy without location keeps no EXIF at all.
+        let at = bytes.windows(4).position(|w| w == b"\x25\x88\x04\0").unwrap();
+        bytes[at + 2] = 7;
+        let src = dir.join("b.jpg");
+        std::fs::write(&src, &bytes).unwrap();
+        (app.path, app.img) = (Some(src.clone()), Some(decode(&src).unwrap()));
+        app.write(dir.join("b-gone.jpg"), true);
+        assert_eq!(facts("b-gone.jpg"), exif::Facts::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2229,6 +2258,8 @@ mod tests {
             image::Rgb((seed >> 8).to_le_bytes()[..3].try_into().unwrap())
         });
         noise.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
+        // Without EXIF, its frame starts inside the first 256 KiB: no second, whole read.
+        assert!(bytes.len() > 300 << 10 && !segments_past(&bytes[..256 << 10]));
         // EXIF with one entry, Make "Abc", right after the start marker.
         let exif = b"\xFF\xE1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x0F\x01\x02\0\x04\0\0\0Abc\0\0\0\0\0";
         bytes.splice(2..2, exif.iter().copied());
@@ -2239,6 +2270,8 @@ mod tests {
         // After 320 KiB of other APP segments, past the cut: read from the whole file.
         let filler: Vec<u8> = (0..5).flat_map(|_| [&[0xFF, 0xEF, 0xFF, 0xFF][..], &[0; 0xFFFD]].concat()).collect();
         bytes.splice(2..2, filler);
+        assert!(segments_past(&bytes[..256 << 10]));
+        assert!(segments_past(&bytes[..2 + 0x10001]) && !segments_past(b"\xFF\xD8\0\0"), "cut right after a segment; a broken file");
         std::fs::write(dir.join("b.jpg"), &bytes).unwrap();
         assert_eq!(camera("b.jpg").as_deref(), Some("Abc"));
         // A HEIC, whatever its name: its EXIF is not read, which the panel says instead of "none".
