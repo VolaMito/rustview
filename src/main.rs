@@ -275,14 +275,40 @@ fn decode(path: &Path) -> image::ImageResult<RgbaImage> {
 /// The ICC profile and EXIF of `path`, for a save to keep. The pixels were turned upright on decode, so EXIF's
 /// orientation becomes "upright" too; else other viewers would turn them a second time.
 fn metadata(path: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    let Some(mut decoder) = ImageReader::open(path).and_then(|r| r.with_guessed_format()).ok().and_then(|r| r.into_decoder().ok()) else {
-        return (None, None);
+    // The file may have been replaced by a broken one since it opened: a decoder panic must not lose the edits.
+    std::panic::catch_unwind(|| {
+        let Some(mut decoder) = ImageReader::open(path).and_then(|r| r.with_guessed_format()).ok().and_then(|r| r.into_decoder().ok()) else {
+            return (None, None);
+        };
+        let exif = decoder.exif_metadata().ok().flatten().and_then(|mut exif| {
+            let _ = image::metadata::Orientation::remove_from_exif_chunk(&mut exif);
+            drop_thumbnail(&mut exif)?;
+            Some(exif)
+        });
+        // What we write is always RGB(A): a CMYK or gray profile would describe other pixels.
+        let icc = decoder.icc_profile().ok().flatten().filter(|icc| icc.get(16..20) == Some(b"RGB ".as_slice()));
+        (icc, exif)
+    })
+    .unwrap_or_default()
+}
+
+/// Unlinks IFD1 from a TIFF-headed EXIF block: it holds the camera's thumbnail of the photo before any edit, where
+/// a face blurred or cropped away would still show. None when the block is not readable that far (then it is not kept).
+fn drop_thumbnail(exif: &mut [u8]) -> Option<()> {
+    let little = match exif.get(..4)? {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
     };
-    let mut exif = decoder.exif_metadata().ok().flatten();
-    if let Some(exif) = &mut exif {
-        let _ = image::metadata::Orientation::remove_from_exif_chunk(exif);
-    }
-    (decoder.icc_profile().ok().flatten(), exif)
+    let num = |at: usize, len: usize| {
+        let b = exif.get(at..at.checked_add(len)?)?;
+        Some(b.iter().enumerate().fold(0usize, |n, (i, &v)| n | (v as usize) << (8 * if little { i } else { len - 1 - i })))
+    };
+    let ifd0 = num(4, 4)?;
+    // The 4-byte link to IFD1 follows IFD0's entry count and its 12-byte entries.
+    let link = ifd0.checked_add(2 + 12 * num(ifd0, 2)?)?;
+    exif.get_mut(link..link.checked_add(4)?)?.fill(0);
+    Some(())
 }
 
 /// An encoder that writes them; one that cannot only loses them, the save still goes ahead.
@@ -1722,7 +1748,14 @@ impl eframe::App for App {
             } else if self.owner && self.settings.keep_running && !self.quit {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide(ctx, frame);
+            } else {
+                // The window really closes: files sent from here on open their own window.
+                instance::closing();
             }
+        }
+        // A photo still decoding when the window hid lands here, and hidden there is no `ui` (`poll`) to take it.
+        if self.hidden {
+            while self.loader.done.try_recv().is_ok() {}
         }
         self.trim();
     }
@@ -1900,6 +1933,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        instance::closing();
         self.tray = None;
         self.close_video(gl);
         // shortcut: last writer wins when two windows (single instance off) change settings; merge on save if that bites.
@@ -1981,8 +2015,9 @@ mod tests {
         let mut bytes = Vec::new();
         let src = image::RgbImage::from_fn(20, 10, |x, y| image::Rgb([x as u8 * 12, y as u8 * 25, 90]));
         src.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
-        // Little-endian EXIF, two entries: orientation 6 (turn 90° clockwise) and Software "rv1".
-        let exif = b"\xFF\xE1\x00\x2EExif\0\0II*\0\x08\0\0\0\x02\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\x31\x01\x02\0\x04\0\0\0rv1\0\0\0\0\0";
+        // Little-endian EXIF, two entries: orientation 6 (turn 90° clockwise) and Software "rv1"; then the link to an
+        // (empty) IFD1 at 38, where a thumbnail would be.
+        let exif = b"\xFF\xE1\x00\x34Exif\0\0II*\0\x08\0\0\0\x02\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\x31\x01\x02\0\x04\0\0\0rv1\0\x26\0\0\0\0\0\0\0\0\0";
         bytes.splice(2..2, exif.iter().copied());
         let path = dir.join("a.jpg");
         std::fs::write(&path, &bytes).unwrap();
@@ -1998,12 +2033,19 @@ mod tests {
             let exif = decoder.exif_metadata().unwrap().expect("EXIF kept");
             assert!(exif.windows(4).any(|w| w == b"rv1\0"), "{name}: the other tag kept");
             assert_eq!(image::metadata::Orientation::from_exif_chunk(&exif), Some(image::metadata::Orientation::NoTransforms), "{name}");
+            assert_eq!(exif[34..38], [0; 4], "{name}: no link to the old thumbnail");
             let saved = decode(&dir.join(name)).unwrap();
             assert_eq!(saved.dimensions(), (10, 20), "{name}: not turned again");
             let close = saved.pixels().zip(upright.pixels()).all(|(a, b)| a.0.iter().zip(b.0).all(|(x, y)| x.abs_diff(y) < 40));
             assert!(close, "{name}: same pixels");
         }
         let _ = std::fs::remove_dir_all(dir);
+        // Big-endian too; anything unreadable is not kept at all.
+        let mut be = b"MM\0*\0\0\0\x08\0\0\0\0\0\x26".to_vec();
+        assert!(drop_thumbnail(&mut be).is_some() && be.ends_with(&[0; 4]));
+        for bad in [&b"II*\0\xF0\0\0\0"[..], b"II*\0\x08\0\0\0\x02\0", b"Exif\0\0II*\0\x08\0\0\0\0\0\0\0\0\0", b"", b"II*\0\xFF\xFF\xFF\xFF"] {
+            assert!(drop_thumbnail(&mut bad.to_vec()).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

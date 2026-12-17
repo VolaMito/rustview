@@ -10,8 +10,10 @@ fn signed(v: f32) -> String {
 /// image here is), and the memory is there, as a failed allocation aborts the process with the edits.
 fn fits(from: [u32; 2], to: [u32; 2]) -> bool {
     let pixels = to[0] as usize * to[1] as usize;
-    // Besides the result, Lanczos keeps an f32 copy (16 bytes a pixel) of the old width at the new height.
-    pixels * 4 <= 512 << 20 && Vec::<u8>::new().try_reserve_exact(pixels * 4 + from[0] as usize * to[1] as usize * 16).is_ok()
+    // Besides the result: the undo step's copy of the old image, and Lanczos's f32 copy (16 bytes a pixel) of the old
+    // width at the new height.
+    let need = pixels * 4 + from[0] as usize * from[1] as usize * 4 + from[0] as usize * to[1] as usize * 16;
+    pixels * 4 <= 512 << 20 && Vec::<u8>::new().try_reserve_exact(need).is_ok()
 }
 
 /// Apply (primary) and a secondary action side by side, each half the width; which one was clicked.

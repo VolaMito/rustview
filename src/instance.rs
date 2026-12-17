@@ -23,6 +23,13 @@ pub type Request = (PathBuf, bool);
 const QUIT: u16 = 2;
 static QUIT_ASKED: AtomicBool = AtomicBool::new(false);
 
+/// The window is closing for good: a file sent now is not confirmed, so its sender opens its own window.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+pub fn closing() {
+    CLOSING.store(true, Relaxed);
+}
+
 /// `--quit` arrived since the last call.
 pub fn quit_asked() -> bool {
     QUIT_ASKED.swap(false, Relaxed)
@@ -64,6 +71,11 @@ pub fn serve(pipe: File, ctx: eframe::egui::Context) -> mpsc::Receiver<Request> 
             {
                 let wide: Vec<u16> = buf[..n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 match wide[0] {
+                    // No reply: the sender opens the file itself. `--quit` is still answered, so it waits for the exit.
+                    0 | 1 if CLOSING.load(Relaxed) => {
+                        let _ = unsafe { DisconnectNamedPipe(h) };
+                        continue;
+                    }
                     0 | 1 => {
                         crate::background::show();
                         if tx.send((OsString::from_wide(&wide[1..]).into(), wide[0] == 1)).is_err() {
@@ -151,5 +163,12 @@ mod tests {
         // A newer version's request: answered, otherwise ignored.
         assert_eq!(talk(&[7, 0, b'x', 0]), Some(std::process::id()));
         assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err() && !quit_asked());
+        // Closing for good: files are not confirmed (their sender opens its own window), `--quit` still is.
+        closing();
+        assert!(!send(Some(file), false));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        assert_eq!(talk(&QUIT.to_le_bytes()), Some(std::process::id()));
+        assert!(quit_asked());
+        CLOSING.store(false, Relaxed);
     }
 }

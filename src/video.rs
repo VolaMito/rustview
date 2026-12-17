@@ -1078,6 +1078,10 @@ impl App {
             self.settings.volume = self.video.state.volume.round().clamp(0.0, 100.0) as u8;
             p.close(gl);
         }
+        // A confirmed delete still waiting for mpv to let go: the player is gone now, so the file can go too.
+        if let Some((path, ..)) = self.video.deleting.take() {
+            let _ = trash::delete(path);
+        }
         // `video_frame` stops looking once the player is gone, so the display may sleep from here.
         if self.video.awake {
             keep_awake(false);

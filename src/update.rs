@@ -398,7 +398,7 @@ type Get<'a> = &'a dyn Fn(&str, usize) -> Result<(u32, Vec<u8>), String>;
 
 /// Asks for the latest release and, if it is newer than `have`, replaces `exe` with its verified `rustview.exe`.
 /// Nothing is left behind on failure: the temporary file goes, `exe` stays as it was. Should a failed swap ever leave
-/// no `exe`, the verified `.new` is never deleted: it is the only rustview.exe there is.
+/// no `exe`, the verified `.new` is never deleted: it is the only rustview.exe there is, and the next run puts it back.
 fn run(get: Get, exe: &Path, have: [u64; 3]) -> Result<Outcome, String> {
     let (status, body) = get(API, 1 << 20)?;
     // No release published yet.
@@ -418,6 +418,11 @@ fn run(get: Get, exe: &Path, have: [u64; 3]) -> Result<Outcome, String> {
     }
     let new = exe.with_extension("new");
     let gone = || !exe.exists();
+    // Only a swap that failed half way leaves a `.new` and no exe, and that `.new` was verified: it goes back in
+    // place first, then the update goes on as usual.
+    if gone() && new.exists() {
+        std::fs::rename(&new, exe).map_err(|e| format!("put .new in place: {e}"))?;
+    }
     if !gone() {
         let _ = std::fs::remove_file(&new);
     }
@@ -871,17 +876,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_exe_never_loses_the_new_one() {
+    fn missing_exe_is_put_back_never_lost() {
         // As a swap whose rollback also failed would leave it: no rustview.exe, only the verified `.new`.
         let exe = install("gone");
         std::fs::rename(&exe, exe.with_extension("new")).unwrap();
         let net = Net::release("v0.2.0", b"MZ new", sums_of(b"MZ new"));
-        assert_eq!(run(&|u, c| net.get(u, c), &exe, [0, 1, 0]), Ok(Outcome::Available("v0.2.0".into())));
-        assert_eq!(std::fs::read(exe.with_extension("new")).unwrap(), b"MZ old");
-        // No `.new` either: the download is kept once the swap cannot take the exe's place.
-        std::fs::remove_file(exe.with_extension("new")).unwrap();
+        assert_eq!(run(&|u, c| net.get(u, c), &exe, [0, 1, 0]), Ok(Outcome::Installed("v0.2.0".into())));
+        assert_eq!((std::fs::read(&exe).unwrap(), std::fs::read(exe.with_extension("old")).unwrap()), (b"MZ new".to_vec(), b"MZ old".to_vec()));
+        assert_eq!(files(&exe), ["rustview.exe", "rustview.old"]);
+        // No `.new` either: the download is kept once the swap cannot take the exe's place, and the next check puts it there.
+        std::fs::remove_file(&exe).unwrap();
         assert!(run(&|u, c| net.get(u, c), &exe, [0, 1, 0]).is_err());
         assert_eq!(std::fs::read(exe.with_extension("new")).unwrap(), b"MZ new");
+        assert_eq!(run(&|u, c| net.get(u, c), &exe, [0, 1, 0]), Ok(Outcome::Installed("v0.2.0".into())));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new");
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
 

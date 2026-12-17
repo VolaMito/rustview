@@ -221,7 +221,11 @@ impl Settings {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("ini.tmp");
-        std::fs::write(&tmp, self.to_text())?;
+        // On disk before the rename: after a power cut the new name must not point at an empty or zero-filled file.
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, self.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, &path)
     }
 }
