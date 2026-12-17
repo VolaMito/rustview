@@ -129,7 +129,8 @@ pub fn percent() -> (&'static str, &'static str) {
 }
 
 /// Status messages that report a failure (the toast shows them in the danger color).
-const FAILED: [&str; 12] = [
+const FAILED: [&str; 13] = [
+    "Yazdırılamadı",
     "Kesit kaydedilemedi: {}",
     "Duvar kâğıdı ayarlanamadı: {}",
     "\"{}\" açılamadı: {}",
@@ -205,6 +206,12 @@ const ROWS: &[[&str; 5]] = &[
     ["Kaydet (üzerine yaz)", "Save (overwrite)", "Speichern (überschreiben)", "Guardar (sobrescribir)", "Enregistrer (remplacer)"],
     ["Değişiklik yok", "No changes", "Keine Änderungen", "No hay cambios", "Aucune modification"],
     ["Farklı kaydet", "Save as", "Speichern unter", "Guardar como", "Enregistrer sous"],
+    ["Konumsuz kopya kaydet…", "Save copy without location…", "Kopie ohne Standort speichern…", "Guardar copia sin ubicación…", "Enregistrer une copie sans position…"],
+    ["{}-konumsuz", "{}-no-location", "{}-ohne-Standort", "{}-sin-ubicacion", "{}-sans-position"],
+    ["Yazdır", "Print", "Drucken", "Imprimir", "Imprimer"],
+    ["Ctrl+P", "Ctrl+P", "Strg+P", "Ctrl+P", "Ctrl+P"],
+    ["Önce kaydet: kaydedilmemiş düzenlemeler yazdırılmaz", "Save first: unsaved edits aren't printed", "Zuerst speichern: Ungespeicherte Änderungen werden nicht gedruckt", "Guarda primero: los cambios sin guardar no se imprimen", "Enregistrez d’abord\u{a0}: les modifications non enregistrées ne sont pas imprimées"],
+    ["Yazdırılamadı", "Couldn't print", "Drucken fehlgeschlagen", "No se pudo imprimir", "Impossible d’imprimer"],
     ["Panoya kopyala", "Copy to clipboard", "In Zwischenablage kopieren", "Copiar al portapapeles", "Copier dans le Presse-papiers"],
     ["Ctrl+S", "Ctrl+S", "Strg+S", "Ctrl+S", "Ctrl+S"],
     ["Ctrl+C", "Ctrl+C", "Strg+C", "Ctrl+C", "Ctrl+C"],

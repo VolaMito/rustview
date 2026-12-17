@@ -284,8 +284,8 @@ fn decode(path: &Path) -> Result<RgbaImage, String> {
 }
 
 /// The ICC profile and EXIF of `path`, for a save to keep. The pixels were turned upright on decode, so EXIF's
-/// orientation becomes "upright" too; else other viewers would turn them a second time.
-fn metadata(path: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+/// orientation becomes "upright" too; else other viewers would turn them a second time. `no_gps`: without the place.
+fn metadata(path: &Path, no_gps: bool) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     // The file may have been replaced by a broken one since it opened: a decoder panic must not lose the edits.
     std::panic::catch_unwind(|| {
         // Not one `image` reads (a HEIC): Windows' decoder gives its profile; its EXIF is not read (known gap).
@@ -293,6 +293,10 @@ fn metadata(path: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
         let exif = decoder.exif_metadata().ok().flatten().and_then(|mut exif| {
             let _ = image::metadata::Orientation::remove_from_exif_chunk(&mut exif);
             exif::drop_thumbnail(&mut exif)?;
+            // A block too broken to find the place in is not kept at all.
+            if no_gps {
+                exif::drop_gps(&mut exif)?;
+            }
             Some(exif)
         });
         // What we write is always RGB(A): a CMYK or gray profile would describe other pixels.
@@ -842,8 +846,8 @@ struct App {
     /// filled in by their own thread (`menu::details_panel`).
     details: bool,
     facts: Option<(PathBuf, Arc<OnceLock<(Option<String>, Option<exif::Facts>)>>)>,
-    /// How setting the wallpaper went, from its thread.
-    wall: Option<mpsc::Receiver<String>>,
+    /// How setting the wallpaper or printing went, from its thread.
+    news: Option<mpsc::Receiver<String>>,
     /// While the right-click menu is open: the file shown when it opened.
     menu_for: Option<Option<PathBuf>>,
 }
@@ -913,7 +917,7 @@ impl App {
             told: false,
             details: false,
             facts: None,
-            wall: None,
+            news: None,
             menu_for: None,
         }
     }
@@ -1110,7 +1114,7 @@ impl App {
         match dialog.set_description(text).set_buttons(buttons).show() {
             rfd::MessageDialogResult::Custom(c) if c == discard => true,
             rfd::MessageDialogResult::Custom(c) if c == copy => {
-                self.save_as();
+                self.save_as(false);
                 // Saving clears the undo steps; still there means the save was cancelled or failed.
                 self.undo.is_empty()
             }
@@ -1199,18 +1203,20 @@ impl App {
         }
     }
 
-    fn save_as(&mut self) {
+    /// Asks where, then writes a copy; `no_gps` ("Konumsuz kopya kaydet") leaves the place out of its EXIF.
+    fn save_as(&mut self, no_gps: bool) {
         let Some(path) = &self.path else { return };
         // HEIC and the like are only read: their copy is a JPEG.
         let ext = if wic::wanted(path) { "jpg" } else { path.extension().and_then(|e| e.to_str()).unwrap_or("png") };
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let name = if no_gps { t!("{}-konumsuz", stem) } else { t!("{}-düzenli", stem) };
         let writable: Vec<&str> = EXTS.into_iter().filter(|e| !wic::EXTS.contains(e)).collect();
-        let mut dialog = rfd::FileDialog::new().set_file_name(format!("{}.{ext}", t!("{}-düzenli", stem))).add_filter(t("Resim"), &writable);
+        let mut dialog = rfd::FileDialog::new().set_file_name(format!("{name}.{ext}")).add_filter(t("Resim"), &writable);
         if let Some(dir) = path.parent() {
             dialog = dialog.set_directory(dir);
         }
         if let Some(out) = dialog.save_file() {
-            self.write(out);
+            self.write(out, no_gps);
         }
     }
 
@@ -1219,24 +1225,24 @@ impl App {
         let Some(path) = self.path.clone() else { return };
         // Not a type we can write: the edits go to a copy instead of a save that would fail.
         if wic::wanted(&path) {
-            return self.save_as();
+            return self.save_as(false);
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         // Its frames may still be decoding: a still file's `anim` ends within a frame of being shown.
         let animated = if self.anim.as_ref().is_some_and(|a| a.path == path) { t("\nBu hareketli bir resim: kaydedince yalnız ilk kare kalır.") } else { "" };
         if confirm(t("Kaydet"), t!("\"{}\" dosyasının üzerine yazılsın mı? Önceki hâli geri getirilemez.", name) + animated) {
-            self.write(path);
+            self.write(path, false);
         }
     }
 
-    fn write(&mut self, out: PathBuf) {
+    fn write(&mut self, out: PathBuf, no_gps: bool) {
         self.apply_look();
         let (Some(img), quality) = (&self.img, self.settings.jpeg_quality) else { return };
         let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("png").to_owned();
         // Encode into a temporary file first, so a failed save never leaves the target half written.
         let tmp = out.with_extension(format!("rustview-tmp.{ext}"));
         // Read from the original only now, so opening a photo never pays for it.
-        let (icc, exif) = self.path.as_deref().map(metadata).unwrap_or_default();
+        let (icc, exif) = self.path.as_deref().map(|p| metadata(p, no_gps)).unwrap_or_default();
         let create = || std::fs::File::create(&tmp).map(std::io::BufWriter::new).map_err(image::ImageError::IoError);
         let result = match ext.to_ascii_lowercase().as_str() {
             "jpg" | "jpeg" | "jfif" => create().and_then(|file| {
@@ -1341,7 +1347,9 @@ impl App {
         } else if command && pressed(Key::O) {
             self.pick();
         } else if command && pressed(Key::S) && self.img.is_some() {
-            self.save_as();
+            self.save_as(false);
+        } else if command && pressed(Key::P) && self.img.is_some() {
+            self.print(ctx);
         } else if command && !typing && (pressed(Key::Y) || shift && pressed(Key::Z)) {
             self.history(false);
         } else if command && !typing && pressed(Key::Z) {
@@ -1438,7 +1446,7 @@ impl App {
                     });
                     match choice.map(|c| c.inner) {
                         Some([true, _, _]) => self.save(),
-                        Some([_, true, _]) => self.save_as(),
+                        Some([_, true, _]) => self.save_as(false),
                         Some([_, _, true]) => self.copy(&ctx),
                         _ => {}
                     }
@@ -1888,8 +1896,8 @@ impl eframe::App for App {
         }
         self.poll(&ctx, frame);
         self.animate(&ctx, frame);
-        if let Some(said) = self.wall.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            (self.status, self.wall) = (said, None);
+        if let Some(said) = self.news.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            (self.status, self.news) = (said, None);
         }
         if std::mem::take(&mut self.start_hidden) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -2140,7 +2148,7 @@ mod tests {
         (app.path, app.img) = (Some(path), Some(upright.clone()));
         // JPEG, then PNG from that JPEG.
         for name in ["b.jpg", "c.png"] {
-            app.write(dir.join(name));
+            app.write(dir.join(name), false);
             assert_eq!(app.path, Some(dir.join(name)), "{}", app.status);
             let mut decoder = ImageReader::open(dir.join(name)).unwrap().with_guessed_format().unwrap().into_decoder().unwrap();
             let exif = decoder.exif_metadata().unwrap().expect("EXIF kept");
@@ -2173,6 +2181,33 @@ mod tests {
         // An MP4 has an `ftyp` box too, but no HEIF brand: not sent to Windows' HEIF decoder ("install …").
         std::fs::write(dir.join("c.jpg"), b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2\0\0\0\x08free").unwrap();
         assert_eq!(load(&dir.join("c.jpg"), false).err().as_deref(), Some(t("bu dosya türü desteklenmiyor")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_without_location_keeps_the_camera() {
+        let dir = folder("gps");
+        let mut bytes = Vec::new();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([90, 90, 90])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
+        // Little-endian: IFD0 with Make "Abc" and the GPS pointer (38); the GPS directory, latitude 41 and longitude 29.
+        let deg = |d: u32| [d, 1, 0, 1, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let ifd0 = b"II*\0\x08\0\0\0\x02\0\x0F\x01\x02\0\x04\0\0\0Abc\0\x25\x88\x04\0\x01\0\0\0\x26\0\0\0\0\0\0\0";
+        let gps = b"\x02\0\x02\0\x05\0\x03\0\0\0\x44\0\0\0\x04\0\x05\0\x03\0\0\0\x5C\0\0\0\0\0\0\0";
+        let tiff = [&ifd0[..], &gps[..], &deg(41), &deg(29)].concat();
+        let app1 = [&b"\xFF\xE1"[..], &(tiff.len() as u16 + 8).to_be_bytes(), b"Exif\0\0", &tiff].concat();
+        bytes.splice(2..2, app1);
+        let src = dir.join("a.jpg");
+        std::fs::write(&src, &bytes).unwrap();
+        let facts = |name: &str| details(&dir.join(name)).1.unwrap();
+        assert_eq!(facts("a.jpg").gps, Some((41.0, 29.0)));
+        let mut app = App::new(Loader::new());
+        for (name, no_gps) in [("kept.jpg", false), ("gone.jpg", true), ("gone.png", true)] {
+            (app.path, app.img) = (Some(src.clone()), Some(decode(&src).unwrap()));
+            app.write(dir.join(name), no_gps);
+            assert_eq!(app.path, Some(dir.join(name)), "{}", app.status);
+            let f = facts(name);
+            assert_eq!((f.gps.is_some(), f.camera.as_deref()), (!no_gps, Some("Abc")), "{name}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2285,7 +2320,7 @@ mod tests {
         let anim = Anim { path: path.clone(), rx, stop: Arc::default(), frames: vec![img.clone(); 3], delays: vec![100; 3], start: 0.0, shown: 2 };
         (app.path, app.img, app.tex, app.anim) = (Some(path.clone()), Some(img), Some(tex), Some(anim));
         app.facts = Some((path.clone(), Arc::default()));
-        app.write(path.clone());
+        app.write(path.clone(), false);
         assert!(path.exists(), "{}", app.status);
         assert!(app.anim.is_none() && app.tex.is_none(), "the old frames no longer play, the texture comes from `img`");
         assert!(app.facts.is_none(), "the info panel reads the saved file again");

@@ -205,6 +205,16 @@ fn narrow(theme: egui::Theme) {
         saver(size, theme, 1.0)(&mut h, "11-video");
         h.get_by_label(t("Diğer")).click();
         saver(size, theme, 1.0)(&mut h, "16-video-diger");
+        h.key_press(Key::Escape);
+        // The photo's right-click menu, taller than these windows: it scrolls.
+        show(h.state_mut(), photo(1600, 1000), "IMG_2041.jpg");
+        let at = pos2(size[0] * 0.3, size[1] / 2.0);
+        h.hover_at(at);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        saver(size, theme, 1.0)(&mut h, "02d-foto-menu");
     }
 }
 

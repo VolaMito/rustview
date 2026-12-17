@@ -12,6 +12,8 @@ enum Pick {
     Path,
     Reveal,
     SaveAs,
+    SaveNoGps,
+    Print,
     Left,
     Right,
     Wallpaper,
@@ -142,12 +144,18 @@ impl App {
     pub(super) fn file_menu(&mut self, resp: &egui::Response) {
         let video = self.on_video();
         let mut pick = None;
-        let open = resp.context_menu(|ui| {
+        // In the smallest windows the photo's menu is taller than the window: it scrolls there. As tall as it needs up
+        // to that (the minimum too): else it would only get the room below the pointer.
+        let room = resp.ctx.content_rect().height() - 2.0 * theme::L;
+        let scroll = egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room);
+        let open = resp.context_menu(|ui| _ = scroll.show(ui, |ui| {
             ui.set_min_width(240.0);
             let photo = [(Pick::Copy, t("Kopyala"), t("Ctrl+C"))];
             let both = [(Pick::Path, t("Yolu kopyala"), ""), (Pick::Reveal, t("Klasörde göster"), "")];
             let more = [
                 (Pick::SaveAs, t("Farklı kaydet"), t("Ctrl+S")),
+                (Pick::SaveNoGps, t("Konumsuz kopya kaydet…"), ""),
+                (Pick::Print, t("Yazdır"), t("Ctrl+P")),
                 (Pick::Left, t("Sola döndür"), ""),
                 (Pick::Right, t("Sağa döndür"), ""),
                 (Pick::Wallpaper, t("Duvar kâğıdı yap"), ""),
@@ -165,7 +173,7 @@ impl App {
             if theme::danger_item(ui, t("Sil"), t("Delete")).clicked() {
                 pick = Some(Pick::Delete);
             }
-        });
+        }));
         if open.is_none() {
             self.menu_for = None;
             return;
@@ -180,7 +188,9 @@ impl App {
                 self.status = t("Panoya kopyalandı").to_owned();
             }
             Some(Pick::Reveal) => reveal(&path),
-            Some(Pick::SaveAs) => self.save_as(),
+            Some(Pick::SaveAs) => self.save_as(false),
+            Some(Pick::SaveNoGps) => self.save_as(true),
+            Some(Pick::Print) => self.print(&resp.ctx),
             Some(Pick::Left) => self.reshape(|img| imageops::rotate270(img)),
             Some(Pick::Right) => self.reshape(|img| imageops::rotate90(img)),
             Some(Pick::Wallpaper) => self.wallpaper(&resp.ctx),
@@ -200,7 +210,7 @@ impl App {
         let Some(img) = &self.img else { return };
         let (img, out, ctx, turn) = (img.clone(), settings::data_dir().map(|d| d.join("duvar.jpg")), ctx.clone(), next_turn());
         let (tx, rx) = mpsc::channel();
-        self.wall = Some(rx);
+        self.news = Some(rx);
         std::thread::spawn(move || {
             let set = || -> Result<bool, String> {
                 use image::buffer::ConvertBuffer;
@@ -239,9 +249,54 @@ impl App {
     }
 }
 
+impl App {
+    /// Hands the file to Windows' print verb, on its own thread (the shell may take a moment). Every image type has
+    /// one whatever app opens it (`HKCR\SystemFileAssociations\image\shell\print`: Windows' photo printing wizard).
+    /// It prints the file, so not with unsaved edits, which would not be on paper. Never from tests or the bench:
+    /// it opens a dialog.
+    pub(super) fn print(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.path.clone().filter(|_| self.img.is_some()) else { return };
+        if self.modified() {
+            self.status = t("Önce kaydet: kaydedilmemiş düzenlemeler yazdırılmaz").to_owned();
+            return;
+        }
+        if cfg!(test) || bench::on() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.news = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || unsafe {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+            use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+            // The shell's verbs may use COM; it asks for an apartment-threaded caller.
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let r = ShellExecuteW(None, windows::core::w!("print"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);
+            // ShellExecute's old contract: 32 and below is an error code.
+            if r.0 as isize <= 32 {
+                let _ = tx.send(t("Yazdırılamadı").to_owned());
+                ctx.request_repaint();
+            }
+            if com {
+                CoUninitialize();
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsaved_edits_are_not_printed() {
+        let mut app = App::new(Loader::new());
+        (app.path, app.img) = (Some(PathBuf::from(r"C:\yok\a.jpg")), Some(RgbaImage::new(4, 4)));
+        app.undo.push(RgbaImage::new(4, 4));
+        app.print(&egui::Context::default());
+        assert_eq!(app.status, t("Önce kaydet: kaydedilmemiş düzenlemeler yazdırılmaz"));
+        assert!(app.news.is_none(), "nothing sent to the shell");
+    }
 
     #[test]
     fn only_the_latest_wallpaper_click_counts() {

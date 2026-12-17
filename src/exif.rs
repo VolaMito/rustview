@@ -124,6 +124,24 @@ pub fn drop_thumbnail(exif: &mut [u8]) -> Option<()> {
     Some(())
 }
 
+/// Removes where the photo was taken: the GPS directory's entry count, entries and their values are zeroed. IFD0 keeps
+/// its pointer, now to an empty directory, which every reader takes as valid (a zero offset would point at the
+/// header). Camera and date stay. None when the block is not readable that far.
+pub fn drop_gps(exif: &mut [u8]) -> Option<()> {
+    let (ifd0, link, wipe) = {
+        let t = Tiff::new(exif)?;
+        let ifd0 = t.ifd0()?;
+        let link = t.link(ifd0)?;
+        let Some(gps) = t.entries(ifd0).iter().find(|e| e.tag == 0x8825).and_then(|e| t.int(e)) else { return Some(()) };
+        let end = t.link(gps)?.min(exif.len());
+        let mut wipe: Vec<_> = t.entries(gps).iter().filter(|e| e.len > 4).map(|e| e.at..e.at + e.len).collect();
+        wipe.push(gps.min(end)..end);
+        (ifd0, link, wipe)
+    };
+    wipe_outside(exif, wipe, ifd0..link + 4);
+    Some(())
+}
+
 /// Zeroes the ranges, all within `exif`, except any that overlaps the header or IFD0 (`ifd0`, its link included): a
 /// crafted offset there would wipe the block's own structure. IFD0 may sit anywhere, the end of the block too.
 fn wipe_outside(exif: &mut [u8], ranges: Vec<std::ops::Range<usize>>, ifd0: std::ops::Range<usize>) {
@@ -387,6 +405,30 @@ mod tests {
         assert_eq!(&b[8..14], &[0; 6], "thumbnail bytes zeroed");
         assert!(b.ends_with(&[0; 4]), "unlinked");
         assert_eq!(read(&b).camera.as_deref(), Some("Abc"), "IFD0 itself untouched");
+    }
+
+    #[test]
+    fn location_is_dropped_the_rest_kept() {
+        for little in [true, false] {
+            let mut b = camera(little);
+            assert!(read(&b).gps.is_some());
+            let before = read(&b);
+            drop_gps(&mut b).unwrap();
+            let after = read(&b);
+            assert_eq!(after.gps, None);
+            assert_eq!(after, Facts { gps: None, ..before }, "camera, date and exposure kept");
+            // The degrees' bytes themselves are gone, not only unreachable.
+            assert!(!b.windows(8).any(|w| w == rationals(little, &[(151, 1)]).as_slice()));
+        }
+        // No GPS: nothing changes; not a TIFF block: None.
+        let mut plain = block(true, &[vec![(0x010F, 2, 6, b"Canon\0".to_vec())]]);
+        let copy = plain.clone();
+        assert!(drop_gps(&mut plain).is_some() && plain == copy);
+        assert!(drop_gps(&mut b"Exif\0\0".to_vec()).is_none());
+        // A GPS pointer at the header: left alone.
+        let mut evil = block(true, &[vec![(0x8825, 4, 1, 0u32.to_le_bytes().to_vec())]]);
+        drop_gps(&mut evil).unwrap();
+        assert!(evil.starts_with(b"II*\0\x08\0\0\0"));
     }
 
     #[test]
