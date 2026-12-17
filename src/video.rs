@@ -105,12 +105,26 @@ pub struct Video {
     deleting: Option<(PathBuf, u64, Instant)>,
     /// The marked start and end of a cut (I, O), in the order they were set.
     pub(super) cut: [Option<f64>; 2],
-    /// A cut being saved: its cancel flag and its thread's messages; the thread drops the sender when it is done.
-    /// Kept when the player goes: the cut has a core of its own.
-    pub(super) cutting: Option<(Arc<AtomicBool>, mpsc::Receiver<String>)>,
+    /// A cut being saved. Kept when the player goes: the cut has a core of its own.
+    pub(super) cutting: Option<Cutting>,
     /// From the creation context: mpv's render context needs it.
     pub gl_proc: Option<GetProc>,
 }
+
+pub(super) struct Cutting {
+    cancel: Arc<AtomicBool>,
+    /// The span is read and the file is being written and checked: mpv's write cannot be stopped midway.
+    pub(super) writing: Arc<AtomicBool>,
+    /// The thread's messages; it drops the sender when it is done.
+    news: mpsc::Receiver<String>,
+    /// When the last message came.
+    pub(super) heard: Instant,
+    src: PathBuf,
+    span: [f64; 2],
+}
+
+/// A hidden window's update restart waits for a cut until it has been silent this long.
+pub(super) const STUCK: Duration = Duration::from_secs(600);
 
 /// The core: made on a thread at startup when a video was opened (`main`), otherwise on first use; destroyed
 /// when the window hides (`Player::close`), made again by the next video.
@@ -454,21 +468,71 @@ fn cut_ext(video: &Path) -> String {
     if ["mp4", "mkv", "webm", "mov"].contains(&ext.as_str()) { ext } else { "mkv".to_owned() }
 }
 
+fn cut_label([a, b]: [f64; 2]) -> String {
+    format!("{}-{}", stamp(a), stamp(b))
+}
+
+/// Where a cut is written before it is checked and named, one per container it may try (see `cut_with`). The folder
+/// listing skips these names.
+fn cut_tmps(src: &Path, span: [f64; 2]) -> Vec<PathBuf> {
+    let (dir, stem, label) = (src.parent().unwrap_or(Path::new(".")), src.file_stem().unwrap_or_default().to_string_lossy(), cut_label(span));
+    let ext = cut_ext(src);
+    let exts = if ext == "mkv" { vec![ext] } else { vec![ext, "mkv".to_owned()] };
+    exts.iter().map(|ext| dir.join(format!("{stem} {label}.rustview-tmp.{ext}"))).collect()
+}
+
 /// How far the cache got from `a` to `b`, 0..=1 (it starts at the keyframe before `a`).
 fn filled(t: f64, [a, b]: [f64; 2]) -> f64 {
     ((t - a) / (b - a)).clamp(0.0, 1.0)
+}
+
+/// Bytes a cut takes on each of its two disks (the cache, then the file): the span's share of the source, a tenth more.
+fn need(size: u64, [a, b]: [f64; 2], dur: Option<f64>) -> u64 {
+    let share = dur.filter(|d| *d > 0.0).map_or(1.0, |d| ((b.min(d) - a) / d).clamp(0.0, 1.0));
+    (size as f64 * share * 1.1) as u64
+}
+
+/// What a cut needing `n` bytes misses, given the cache's and the folder's (volume, free bytes): None when both fit.
+fn short(n: u64, (cache, cache_free): (String, u64), (dir, dir_free): (String, u64)) -> Option<u64> {
+    if cache == dir { (cache_free < 2 * n).then_some(2 * n) } else { (cache_free < n || dir_free < n).then_some(n) }
+}
+
+/// The volume holding `dir` and the bytes free there for this user.
+fn disk(dir: &Path) -> Option<(String, u64)> {
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumePathNameW};
+    let name = windows::core::HSTRING::from(dir);
+    let (mut volume, mut free) = ([0u16; 261], 0u64);
+    unsafe { GetVolumePathNameW(&name, &mut volume).ok()? };
+    unsafe { GetDiskFreeSpaceExW(&name, Some(&mut free), None, None).ok()? };
+    let len = volume.iter().position(|&c| c == 0).unwrap_or(volume.len());
+    Some((String::from_utf16_lossy(&volume[..len]).to_lowercase(), free))
+}
+
+/// Whether a written cut of `[a, b]` is whole: as long as the span up to the source's end, less a second.
+fn whole(got: Option<f64>, [a, b]: [f64; 2], src_dur: Option<f64>) -> bool {
+    got.is_some_and(|got| got >= b.min(src_dur.unwrap_or(b)) - a - 1.0)
 }
 
 /// `command_async` tag of the cut's write.
 const DUMP: u64 = 1;
 /// Without the cache growing this long, the cut gives up.
 const STALL: Duration = Duration::from_secs(15);
+/// The longest a file may take to open (a sleeping disk, a slow share).
+const LOAD: Duration = Duration::from_secs(60);
 
 /// Saves `span` of `src` beside it without re-encoding: a hidden core of its own (no window, no sound, no decoding
 /// for the screen) reads the span into its disk cache, then writes the cache out (`dump-cache`). Blocks: run it on a
 /// thread. `progress` gets the share read so far, then None while writing. Ok(None): cancelled, nothing left behind.
 fn cut(src: &Path, span: [f64; 2], aid: &str, sid: &str, cancel: &AtomicBool, progress: impl FnMut(Option<f64>)) -> Result<Option<PathBuf>, String> {
     let size = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
+    // A temp file left by a cut that died goes; making ours now reports a folder we cannot write to (Windows' own
+    // words) before the whole span is read.
+    let tmps = cut_tmps(src, span);
+    for tmp in &tmps {
+        let _ = std::fs::remove_file(tmp);
+    }
+    std::fs::File::create(&tmps[0]).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&tmps[0]);
     let cache = std::env::temp_dir();
     let own = [
         ("vo", "null".to_owned()),
@@ -486,24 +550,45 @@ fn cut(src: &Path, span: [f64; 2], aid: &str, sid: &str, cancel: &AtomicBool, pr
     ];
     let options: Vec<(&str, String)> = QUIET.iter().map(|&(k, v)| (k, v.to_owned())).chain(own).collect();
     let m = Mpv::new(&options)?;
-    let r = cut_with(m, src, span, aid, sid, cancel, progress);
+    let r = cut_with(m, src, size, span, aid, sid, cancel, progress);
     unsafe { (api().mpv_terminate_destroy)(m.0) };
+    // A temp file mpv still held (a check cancelled or timed out while opening it) can go only now.
+    if !matches!(r, Ok(Some(_))) {
+        for tmp in &tmps {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
     r
 }
 
-fn cut_with(m: Mpv, src: &Path, [a, b]: [f64; 2], aid: &str, sid: &str, cancel: &AtomicBool, mut progress: impl FnMut(Option<f64>)) -> Result<Option<PathBuf>, String> {
-    let r = m.command(&["loadfile", &src.to_string_lossy(), "replace", "-1", &format!("start={a},aid={aid},sid={sid}")]);
+#[allow(clippy::too_many_arguments)]
+fn cut_with(m: Mpv, src: &Path, size: u64, [a, b]: [f64; 2], aid: &str, sid: &str, cancel: &AtomicBool, mut progress: impl FnMut(Option<f64>)) -> Result<Option<PathBuf>, String> {
+    // A negative start counts from the end.
+    let r = m.command(&["loadfile", &src.to_string_lossy(), "replace", "-1", &format!("start={},aid={aid},sid={sid}", a.max(0.0))]);
     if r < 0 {
         return Err(mpv::err(r));
     }
-    let (mut restarted, mut grew) = (false, (f64::NEG_INFINITY, Instant::now()));
+    let (mut restarted, mut grew, mut dur) = (false, (f64::NEG_INFINITY, Instant::now()), None);
     loop {
         if cancel.load(Relaxed) {
             return Ok(None);
         }
         let e = unsafe { &*(api().mpv_wait_event)(m.0, 0.1) };
         match e.event_id {
-            mpv::EV_PLAYBACK_RESTART => restarted = true,
+            mpv::EV_PLAYBACK_RESTART => {
+                if !restarted {
+                    dur = m.get("duration").and_then(|d| d.parse::<f64>().ok());
+                    let n = need(size, [a, b], dur);
+                    let dir = src.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                    if let (Some(cache), Some(here)) = (disk(&std::env::temp_dir()), disk(dir))
+                        && let Some(want) = short(n, cache, here)
+                    {
+                        return Err(t!("diskte yeterli yer yok ({} gerekli)", size_text(want)));
+                    }
+                }
+                // Opening (a sleeping disk, a slow share) is not a stall.
+                (restarted, grew.1) = (true, Instant::now());
+            }
             mpv::EV_END_FILE | mpv::EV_SHUTDOWN => {
                 let code = if e.event_id == mpv::EV_END_FILE { unsafe { (*(e.data as *const mpv::EventEndFile)).error } } else { 0 };
                 return Err(if code < 0 { mpv::err(code) } else { t("video okunamadı").to_owned() });
@@ -521,20 +606,19 @@ fn cut_with(m: Mpv, src: &Path, [a, b]: [f64; 2], aid: &str, sid: &str, cancel: 
                 grew = (end, Instant::now());
             }
         }
-        if grew.1.elapsed() > STALL {
+        if grew.1.elapsed() > if restarted { STALL } else { LOAD } {
             return Err(t("video okunamadı").to_owned());
         }
     }
     progress(None);
-    let label = format!("{}-{}", stamp(a), stamp(b));
-    let dir = src.parent().unwrap_or(Path::new("."));
-    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
     let mut why = String::new();
-    let ext = cut_ext(src);
     // A container that cannot hold these codecs (H.264 in WebM, say) fails to start writing: then Matroska.
-    for ext in if ext == "mkv" { vec![ext] } else { vec![ext, "mkv".to_owned()] } {
-        let tmp = dir.join(format!("{stem} {label}.rustview-tmp.{ext}"));
-        m.command_async(DUMP, &["dump-cache", &a.to_string(), &b.to_string(), &tmp.to_string_lossy()]);
+    for tmp in cut_tmps(src, [a, b]) {
+        let r = m.command_async(DUMP, &["dump-cache", &a.to_string(), &b.to_string(), &tmp.to_string_lossy()]);
+        if r < 0 {
+            why = mpv::err(r);
+            continue;
+        }
         let mut aborted = false;
         let reply = loop {
             let e = unsafe { &*(api().mpv_wait_event)(m.0, 0.1) };
@@ -545,15 +629,67 @@ fn cut_with(m: Mpv, src: &Path, [a, b]: [f64; 2], aid: &str, sid: &str, cancel: 
                 unsafe { (api().mpv_abort_async_command)(m.0, DUMP) };
             }
         };
-        if reply >= 0 && !cancel.load(Relaxed) {
-            let out = beside(src, &label, &ext);
-            return std::fs::rename(&tmp, &out).map(|()| Some(out)).map_err(|e| e.to_string());
+        // dump-cache only logs a failed write (a full disk, say) and still succeeds: the file is opened to see it whole.
+        let checked = reply >= 0 && !cancel.load(Relaxed) && std::fs::metadata(&tmp).is_ok_and(|f| f.len() > 0) && whole(length(m, &tmp, cancel), [a, b], dur);
+        if checked && !cancel.load(Relaxed) {
+            let r = settle(&tmp, src, &cut_label([a, b]));
+            if r.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return r.map(Some);
         }
         let _ = std::fs::remove_file(&tmp);
         if cancel.load(Relaxed) {
             return Ok(None);
         }
+        if reply >= 0 {
+            return Err(t("yazılan dosya eksik").to_owned());
+        }
         why = mpv::err(reply);
+    }
+    Err(why)
+}
+
+/// The length of `file` opened on `m` without a cache, None when it does not open. A file that opened is let go
+/// again (so it can be renamed); one still opening on cancel or timeout only when the core is destroyed (`cut`).
+fn length(m: Mpv, file: &Path, cancel: &AtomicBool) -> Option<f64> {
+    if m.command(&["loadfile", &file.to_string_lossy(), "replace", "-1", "cache=no"]) < 0 {
+        return None;
+    }
+    let (until, mut started) = (Instant::now() + LOAD, false);
+    while Instant::now() < until && !cancel.load(Relaxed) {
+        // The span's own END_FILE comes before this file's START_FILE.
+        match unsafe { (*(api().mpv_wait_event)(m.0, 0.1)).event_id } {
+            mpv::EV_START_FILE => started = true,
+            mpv::EV_END_FILE if started => return None,
+            mpv::EV_PLAYBACK_RESTART => {
+                let got = m.get("duration").and_then(|d| d.parse().ok());
+                m.command(&["stop"]);
+                let until = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < until && unsafe { (*(api().mpv_wait_event)(m.0, 0.1)).event_id } != mpv::EV_END_FILE {}
+                return got;
+            }
+            mpv::EV_SHUTDOWN => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Gives the checked cut its name beside the source, never over a file that appeared since `beside` looked.
+fn settle(tmp: &Path, src: &Path, label: &str) -> Result<PathBuf, String> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    let ext = tmp.extension().unwrap_or_default().to_string_lossy();
+    let mut why = String::new();
+    for _ in 0..10 {
+        let out = beside(src, label, &ext);
+        // Without MOVEFILE_REPLACE_EXISTING: a name taken in between fails instead of being replaced.
+        let r = unsafe { MoveFileExW(&windows::core::HSTRING::from(tmp), &windows::core::HSTRING::from(out.as_path()), MOVE_FILE_FLAGS(0)) };
+        match r.map_err(std::io::Error::from) {
+            Ok(()) => return Ok(out),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => why = e.to_string(),
+            Err(e) => return Err(e.to_string()),
+        }
     }
     Err(why)
 }
@@ -930,11 +1066,12 @@ impl App {
                 }
                 ui.separator();
                 let running = v.cutting.is_some();
-                let save = if running { t("Kesiti iptal et") } else { t("Kesiti kaydet") };
+                let writing = v.cutting.as_ref().is_some_and(|c| c.writing.load(Relaxed));
+                let save = if writing { t("Kesit yazılıyor…") } else if running { t("Kesiti iptal et") } else { t("Kesiti kaydet") };
                 let items = [
                     (t("Başlangıcı işaretle"), "I", Act::MarkStart, true),
                     (t("Bitişi işaretle"), "O", Act::MarkEnd, true),
-                    (save, "", Act::Cut, running || span(v.cut).is_some()),
+                    (save, "", Act::Cut, !writing && (running || span(v.cut).is_some())),
                     (t("İşaretleri temizle"), "", Act::ClearMarks, v.cut != [None; 2]),
                 ];
                 // The rows are as wide as their ui's content so far: each child ui starts as wide as the menu.
@@ -1235,13 +1372,16 @@ impl App {
 
     /// Marks the start (0) or the end (1) of a cut where the video is; with both marked the span loops as a preview.
     fn mark(&mut self, end: usize) {
+        // Right after a file switch `pos` is still the last video's.
+        if !self.video.state.loaded || self.video.load.is_some() {
+            return;
+        }
         let pos = self.video.state.pos;
         self.video.cut[end] = Some(pos);
         self.status = if end == 0 { t!("Başlangıç: {}", clock(pos)) } else { t!("Bitiş: {}", clock(pos)) };
-        if let Some([a, b]) = span(self.video.cut) {
-            self.video.send(&["set", "ab-loop-a", &a.to_string()]);
-            self.video.send(&["set", "ab-loop-b", &b.to_string()]);
-        }
+        let [a, b] = span(self.video.cut).map(|s| s.map(|t| t.to_string())).unwrap_or(["no".to_owned(), "no".to_owned()]);
+        self.video.send(&["set", "ab-loop-a", &a]);
+        self.video.send(&["set", "ab-loop-b", &b]);
     }
 
     fn clear_marks(&mut self) {
@@ -1252,8 +1392,11 @@ impl App {
 
     /// Starts saving the marked span on its own thread (`cut`), or cancels the one running.
     pub(super) fn save_cut(&mut self, ctx: &egui::Context) {
-        if let Some((cancel, _)) = &self.video.cutting {
-            cancel.store(true, Relaxed);
+        if let Some(c) = &self.video.cutting {
+            // A write runs to its end inside mpv: the menus show "Kesit yazılıyor…" instead of a cancel then.
+            if !c.writing.load(Relaxed) {
+                c.cancel.store(true, Relaxed);
+            }
             return;
         }
         let (Some(span), Some(src)) = (span(self.video.cut), self.path.clone()) else {
@@ -1263,18 +1406,21 @@ impl App {
         // The tracks the player plays; ids of tracks inside the file are the same in the cut's core.
         let on = |sub: bool| self.video.state.tracks.iter().find(|t| t.sub == sub && t.on).map(|t| t.id.to_string());
         let (aid, sid) = (on(false).unwrap_or("auto".to_owned()), on(true).unwrap_or("no".to_owned()));
-        let (cancel, (tx, rx), ctx) = (Arc::new(AtomicBool::new(false)), mpsc::channel(), ctx.clone());
-        let stop = Arc::clone(&cancel);
+        let (cancel, writing, (tx, rx), ctx) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), mpsc::channel(), ctx.clone());
+        let (stop, wrote, file) = (Arc::clone(&cancel), Arc::clone(&writing), src.clone());
         std::thread::spawn(move || {
             let say = |text: String| {
                 let _ = tx.send(text);
                 ctx.request_repaint();
             };
             let mut last = String::new();
-            let done = cut(&src, span, &aid, &sid, &stop, |p| {
+            let done = cut(&file, span, &aid, &sid, &stop, |p| {
                 let text = match p {
                     Some(p) => t!("Kesit hazırlanıyor… %{}", (p * 100.0) as u32),
-                    None => t("Kesit yazılıyor…").to_owned(),
+                    None => {
+                        wrote.store(true, Relaxed);
+                        t("Kesit yazılıyor…").to_owned()
+                    }
                 };
                 if text != last {
                     say(text.clone());
@@ -1282,22 +1428,25 @@ impl App {
                 }
             });
             let name = |out: &Path| out.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            say(match done {
+            let _ = tx.send(match done {
                 Ok(Some(out)) => t!("Kesit kaydedildi: {}. Yeniden kodlanmadığı için önceki anahtar kareden başlar, birkaç saniye uzun olabilir.", name(&out)),
                 Ok(None) => t("Kesit iptal edildi").to_owned(),
                 Err(e) => t!("Kesit kaydedilemedi: {}", e),
             });
+            // Closed before the wake-up: woken earlier, the UI could find the channel empty but open and, hidden, sleep on.
+            drop(tx);
+            ctx.request_repaint();
         });
-        self.video.cutting = Some((cancel, rx));
+        self.video.cutting = Some(Cutting { cancel, writing, news: rx, heard: Instant::now(), src, span });
     }
 
     /// Takes the running cut's messages into the status line; once it is done, the folder is listed anew (its file
     /// joins the arrow keys).
     pub(super) fn cut_news(&mut self) {
-        let Some((_, rx)) = &self.video.cutting else { return };
+        let Some(c) = &mut self.video.cutting else { return };
         loop {
-            match rx.try_recv() {
-                Ok(text) => self.status = text,
+            match c.news.try_recv() {
+                Ok(text) => (self.status, c.heard) = (text, Instant::now()),
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     (self.video.cutting, self.listed) = (None, None);
@@ -1336,13 +1485,23 @@ impl App {
         *v = Video { err: v.err.take(), gl_proc: v.gl_proc.take(), cutting: v.cutting.take(), ..Default::default() };
     }
 
-    /// On exit: a running cut is cancelled and given up to 3 s to remove its file and core, so no half-written
-    /// file is left when the process ends under it.
+    /// On exit: a running cut is cancelled and given time to remove its file and core, so no half-written file is left
+    /// when the process ends under it: 3 s while reading, up to a minute while writing (mpv's write cannot be
+    /// interrupted). Still not done, its temp file is removed if Windows lets it go.
     pub(super) fn end_cut(&mut self) {
-        let Some((cancel, rx)) = self.video.cutting.take() else { return };
-        cancel.store(true, Relaxed);
-        let until = Instant::now() + Duration::from_secs(3);
-        while rx.recv_timeout(until.saturating_duration_since(Instant::now())).is_ok() {}
+        let Some(c) = self.video.cutting.take() else { return };
+        c.cancel.store(true, Relaxed);
+        let started = Instant::now();
+        loop {
+            match c.news.recv_timeout(Duration::from_millis(100)) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                _ if started.elapsed() > Duration::from_secs(if c.writing.load(Relaxed) { 60 } else { 3 }) => break,
+                _ => {}
+            }
+        }
+        for tmp in cut_tmps(&c.src, c.span) {
+            let _ = std::fs::remove_file(tmp);
+        }
     }
 }
 
@@ -1415,6 +1574,44 @@ mod tests {
         assert_eq!(filled(3.0, [4.0, 9.0]), 0.0, "the keyframe before the start");
         assert_eq!(filled(6.5, [4.0, 9.0]), 0.5);
         assert_eq!(filled(12.0, [4.0, 9.0]), 1.0);
+    }
+
+    #[test]
+    fn cut_space_length_and_temp_names() {
+        let gb = 1u64 << 30;
+        assert_eq!(need(gb, [10.0, 35.0], Some(100.0)), (gb as f64 * 0.25 * 1.1) as u64);
+        assert_eq!(need(gb, [90.0, 500.0], Some(100.0)), (gb as f64 * 0.1 * 1.1) as u64, "up to the end");
+        assert_eq!(need(gb, [10.0, 35.0], None), (gb as f64 * 1.1) as u64, "length unknown: the whole file");
+        let at = |volume: &str, free: u64| (volume.to_owned(), free);
+        assert_eq!(short(100, at("c:\\", 150), at("c:\\", 150)), Some(200), "one disk holds cache and file");
+        assert_eq!(short(100, at("c:\\", 200), at("c:\\", 200)), None);
+        assert_eq!(short(100, at("c:\\", 150), at("d:\\", 100)), None);
+        assert_eq!(short(100, at("c:\\", 150), at("d:\\", 99)), Some(100));
+        assert_eq!(short(100, at("c:\\", 99), at("d:\\", 150)), Some(100));
+        assert!(disk(&std::env::temp_dir()).is_some_and(|(volume, free)| volume.ends_with('\\') && free > 0));
+
+        assert!(whole(Some(4.3), [2.5, 6.5], Some(10.0)));
+        assert!(whole(Some(3.1), [2.5, 6.5], Some(10.0)), "a second of slack");
+        assert!(!whole(Some(2.9), [2.5, 6.5], Some(10.0)));
+        assert!(whole(Some(2.6), [7.0, 20.0], Some(10.0)), "a span past the end");
+        assert!(!whole(Some(2.6), [7.0, 20.0], None));
+        assert!(!whole(None, [2.5, 6.5], Some(10.0)), "it did not open");
+
+        let tmp = |name: &str| PathBuf::from(format!(r"C:\v\yaz 1.23-1.02.03.rustview-tmp.{name}"));
+        assert_eq!(cut_tmps(Path::new(r"C:\v\yaz.webm"), [83.4, 3723.0]), [tmp("webm"), tmp("mkv")]);
+        assert_eq!(cut_tmps(Path::new(r"C:\v\yaz.avi"), [83.4, 3723.0]), [tmp("mkv")]);
+    }
+
+    #[test]
+    fn listing_skips_temp_files() {
+        let dir = std::env::temp_dir().join(format!("rustview-liste-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.jpg", "a.rustview-tmp.jpg", "v.mp4", "v 0.02-0.06.rustview-tmp.mp4", "v 0.02-0.06.rustview-tmp.mkv"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert_eq!(siblings(&dir.join("a.jpg")), [dir.join("a.jpg"), dir.join("v.mp4")]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Puts libmpv-2.dll next to the test exe (target\<profile>\deps), where `mpv::load` looks.
@@ -1519,9 +1716,25 @@ mod tests {
         println!("new in %TEMP% after the cut: {left:?}");
         assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("rustview-tmp")));
 
-        // The same cut again: numbered, never over the first.
+        // The check before the rename: the cut is whole, the same file with its last third cut off is not.
+        let (src_dur, no) = (probe(&src).0, AtomicBool::new(false));
+        let short_copy = dir.join("kısa.mp4");
+        let bytes = std::fs::read(&out).unwrap();
+        std::fs::write(&short_copy, &bytes[..bytes.len() * 2 / 3]).unwrap();
+        let m = headless(&[("pause", "yes")]);
+        let (good, bad) = (length(m, &out, &no), length(m, &short_copy, &no));
+        unsafe { (api().mpv_terminate_destroy)(m.0) };
+        println!("length of the cut {good:?}, of its first two thirds {bad:?}");
+        assert!(whole(good, [2.5, 6.5], Some(src_dur)), "{good:?}");
+        assert!(!whole(bad, [2.5, 6.5], Some(src_dur)), "{bad:?}");
+        std::fs::remove_file(&short_copy).unwrap();
+
+        // The same cut again: numbered, never over the first; a temp file a dead cut left is cleared.
+        let stale = cut_tmps(&src, [2.5, 6.5]).remove(0);
+        std::fs::write(&stale, b"half").unwrap();
         let again = cut(&src, [2.5, 6.5], "auto", "no", &AtomicBool::new(false), |_| {}).unwrap().unwrap();
         assert_eq!(again, dir.join("kaynak ş 0.02-0.06 (2).mp4"));
+        assert!(!stale.exists());
 
         // H.264 cannot go into WebM: the cut falls back to Matroska.
         let webm = dir.join("h264.webm");

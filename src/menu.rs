@@ -161,7 +161,12 @@ impl App {
                 (Pick::Wallpaper, t("Duvar kâğıdı yap"), ""),
                 (Pick::Info, t("Bilgi"), "I"),
             ];
-            let cut = if self.video.cutting.is_some() { t("Kesiti iptal et") } else { t("Kesiti kaydet") };
+            // While writing a click does nothing (see `save_cut`).
+            let cut = match &self.video.cutting {
+                Some(c) if c.writing.load(Relaxed) => t("Kesit yazılıyor…"),
+                Some(_) => t("Kesiti iptal et"),
+                None => t("Kesiti kaydet"),
+            };
             let clip = [(Pick::Shot, t("Kareyi kaydet"), "S"), (Pick::Cut, cut, "")];
             let items: Vec<_> = if video { [&clip[..], &both].concat() } else { [&photo[..], &both, &more].concat() };
             for (p, label, key) in items {

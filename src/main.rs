@@ -520,7 +520,8 @@ fn siblings(path: &Path) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| is_image(p) || video::is_video(p))
+        // Not the temp files of a photo or a cut being saved.
+        .filter(|p| (is_image(p) || video::is_video(p)) && !p.file_name().unwrap_or_default().to_string_lossy().contains(".rustview-tmp."))
         .collect();
     files.sort_by(|a, b| natural(a, b));
     files
@@ -1834,13 +1835,20 @@ impl eframe::App for App {
         // until it is clicked the toast says so once.
         if update::ready() && self.owner && !self.quit {
             let asked = update::wants_restart();
-            // Not under a cut still saving in the background: the restart would cancel it.
-            if self.hidden && self.video.cutting.is_none() || asked {
+            // Not under a cut still saving in the background (the restart would cancel it), unless the cut is stuck.
+            let free = self.video.cutting.as_ref().is_none_or(|c| c.heard.elapsed() > video::STUCK);
+            if self.hidden && free || asked {
                 update::restart_later(asked);
                 self.quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if !std::mem::replace(&mut self.told, true) {
-                self.status = t("Güncelleme hazır, bir sonraki açılışta kullanılacak").to_owned();
+            } else {
+                if self.hidden {
+                    // A stuck cut sends nothing that would wake us to look again.
+                    ctx.request_repaint_after(video::STUCK);
+                }
+                if !std::mem::replace(&mut self.told, true) {
+                    self.status = t("Güncelleme hazır, bir sonraki açılışta kullanılacak").to_owned();
+                }
             }
         }
         // Here, not in `ui`: a minimized or covered window gets no `ui`, and its close (tray "Çıkış") went through

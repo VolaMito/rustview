@@ -151,10 +151,10 @@ impl Mpv {
         unsafe { (api().mpv_command)(self.0, ptrs.as_ptr()) }
     }
     /// Never blocks: the one for the UI thread, which is also the render thread. The reply (an
-    /// `EV_COMMAND_REPLY` with `tag`) goes to this handle's event queue.
-    pub fn command_async(&self, tag: u64, args: &[&str]) {
+    /// `EV_COMMAND_REPLY` with `tag`) goes to this handle's event queue; a refused command (< 0) gets none.
+    pub fn command_async(&self, tag: u64, args: &[&str]) -> c_int {
         let (_owned, ptrs) = cstrs(args);
-        unsafe { (api().mpv_command_async)(self.0, tag, ptrs.as_ptr()) };
+        unsafe { (api().mpv_command_async)(self.0, tag, ptrs.as_ptr()) }
     }
     /// Blocks like `command`: event thread, cut thread and bench script only.
     pub fn get(&self, name: &str) -> Option<String> {

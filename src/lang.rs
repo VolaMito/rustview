@@ -456,6 +456,8 @@ const ROWS: &[[&str; 5]] = &[
     ["Kesit kaydedilemedi: {}", "Couldn't save the clip: {}", "Ausschnitt konnte nicht gespeichert werden: {}", "No se pudo guardar el fragmento: {}", "Impossible d’enregistrer l’extrait\u{a0}: {}"],
     ["Kesit iptal edildi", "Clip cancelled", "Ausschnitt abgebrochen", "Fragmento cancelado", "Extrait annulé"],
     ["video okunamadı", "the video couldn't be read", "das Video konnte nicht gelesen werden", "no se pudo leer el vídeo", "la vidéo n’a pas pu être lue"],
+    ["diskte yeterli yer yok ({} gerekli)", "not enough disk space ({} needed)", "nicht genug Speicherplatz ({} benötigt)", "no hay suficiente espacio en disco (se necesitan {})", "espace disque insuffisant ({} nécessaires)"],
+    ["yazılan dosya eksik", "the written file is incomplete", "die geschriebene Datei ist unvollständig", "el archivo escrito está incompleto", "le fichier écrit est incomplet"],
     // tray.rs
     ["Çıkış", "Exit", "Beenden", "Salir", "Quitter"],
     // update.rs: the last check, as the settings page shows it
