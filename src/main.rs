@@ -303,8 +303,23 @@ fn decoder(path: &Path) -> Option<impl ImageDecoder> {
 /// (`App::details`), behind the same guard as `metadata`.
 fn details(path: &Path) -> (Option<String>, exif::Facts) {
     use std::os::windows::fs::MetadataExt;
+    use std::io::Read;
     let modified = std::fs::metadata(path).ok().and_then(|m| local_time(m.last_write_time()));
-    let raw = std::panic::catch_unwind(|| decoder(path)?.exif_metadata().ok().flatten()).ok().flatten();
+    // A JPEG's EXIF is at its start: only that much is read, not all of a large photo again (over a network share).
+    // Other types may keep it after the pixels (WebP), so they are read whole.
+    let jpeg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "jfif"].iter().any(|j| e.eq_ignore_ascii_case(j)));
+    let raw = std::panic::catch_unwind(|| {
+        if jpeg {
+            let mut head = Vec::new();
+            std::fs::File::open(path).ok()?.take(256 << 10).read_to_end(&mut head).ok()?;
+            let decoder = ImageReader::new(std::io::Cursor::new(head)).with_guessed_format().ok()?.into_decoder();
+            decoder.ok()?.exif_metadata().ok().flatten()
+        } else {
+            decoder(path)?.exif_metadata().ok().flatten()
+        }
+    })
+    .ok()
+    .flatten();
     (modified, raw.map(|e| exif::read(&e)).unwrap_or_default())
 }
 
@@ -318,12 +333,19 @@ fn size_text(bytes: u64) -> String {
 
 /// A FILETIME as local time, the way the app writes dates ("5.01.2026 07:08", as `update` does).
 fn local_time(filetime: u64) -> Option<String> {
+    local_time_in(filetime, None)
+}
+
+/// In time zone `tz` (None: this machine's), with daylight saving as it was on that date, not as it is today
+/// (`FileTimeToLocalFileTime` would put a summer photo an hour off in winter).
+fn local_time_in(filetime: u64, tz: Option<&windows::Win32::System::Time::TIME_ZONE_INFORMATION>) -> Option<String> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     let utc = FILETIME { dwLowDateTime: filetime as u32, dwHighDateTime: (filetime >> 32) as u32 };
-    let (mut local, mut t) = (FILETIME::default(), SYSTEMTIME::default());
+    let (mut u, mut t) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     unsafe {
-        windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime(&utc, &mut local).ok()?;
-        windows::Win32::System::Time::FileTimeToSystemTime(&local, &mut t).ok()?;
+        FileTimeToSystemTime(&utc, &mut u).ok()?;
+        SystemTimeToTzSpecificLocalTime(tz.map(|z| z as *const _), &u, &mut t).ok()?;
     }
     Some(format!("{}.{:02}.{} {:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute))
 }
@@ -811,6 +833,8 @@ struct App {
     facts: Option<(PathBuf, Arc<OnceLock<(Option<String>, exif::Facts)>>)>,
     /// How setting the wallpaper went, from its thread.
     wall: Option<mpsc::Receiver<String>>,
+    /// While the right-click menu is open: the file shown when it opened.
+    menu_for: Option<Option<PathBuf>>,
 }
 
 impl App {
@@ -879,6 +903,7 @@ impl App {
             details: false,
             facts: None,
             wall: None,
+            menu_for: None,
         }
     }
 
@@ -1223,6 +1248,8 @@ impl App {
                 self.cache.retain(|p| p.path != out);
                 // The file is the edited still now; its old frames would play again once the undo steps are gone.
                 self.stop_anim();
+                // The info panel reads the new file's time and EXIF.
+                self.facts = None;
                 self.bytes = std::fs::metadata(&out).map_or(0, |m| m.len());
                 self.path = Some(out);
                 self.list();
@@ -2117,6 +2144,47 @@ mod tests {
     }
 
     #[test]
+    fn info_panel_reads_a_large_jpegs_exif_from_its_start() {
+        let dir = folder("exif-head");
+        let mut bytes = Vec::new();
+        let mut seed = 1u32;
+        let noise = image::RgbImage::from_fn(1200, 1200, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb((seed >> 8).to_le_bytes()[..3].try_into().unwrap())
+        });
+        noise.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
+        // EXIF with one entry, Make "Abc", right after the start marker.
+        let exif = b"\xFF\xE1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x0F\x01\x02\0\x04\0\0\0Abc\0\0\0\0\0";
+        bytes.splice(2..2, exif.iter().copied());
+        assert!(bytes.len() > 512 << 10, "past what is read");
+        std::fs::write(dir.join("a.jpg"), &bytes).unwrap();
+        assert_eq!(details(&dir.join("a.jpg")).1.camera.as_deref(), Some("Abc"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_times_keep_the_daylight_saving_of_their_date() {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{SystemTimeToFileTime, TIME_ZONE_INFORMATION};
+        let filetime = |month: u16| {
+            let utc = SYSTEMTIME { wYear: 2026, wMonth: month, wDay: 15, wHour: 12, ..Default::default() };
+            let mut ft = FILETIME::default();
+            unsafe { SystemTimeToFileTime(&utc, &mut ft) }.unwrap();
+            (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64
+        };
+        // Central Europe, not the machine's zone: UTC+1, and +2 from the last Sunday of March to that of October.
+        let cet = TIME_ZONE_INFORMATION {
+            Bias: -60,
+            DaylightBias: -60,
+            StandardDate: SYSTEMTIME { wMonth: 10, wDay: 5, wHour: 3, ..Default::default() },
+            DaylightDate: SYSTEMTIME { wMonth: 3, wDay: 5, wHour: 2, ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(local_time_in(filetime(7), Some(&cet)).as_deref(), Some("15.07.2026 14:00"));
+        assert_eq!(local_time_in(filetime(1), Some(&cet)).as_deref(), Some("15.01.2026 13:00"));
+    }
+
+    #[test]
     fn animated_gif_gives_its_frames_and_delays() {
         use image::{Delay, Frame, codecs::gif::GifEncoder};
         let dir = folder("gif");
@@ -2174,9 +2242,11 @@ mod tests {
         let (_, rx) = mpsc::channel();
         let anim = Anim { path: path.clone(), rx, stop: Arc::default(), frames: vec![img.clone(); 3], delays: vec![100; 3], start: 0.0, shown: 2 };
         (app.path, app.img, app.tex, app.anim) = (Some(path.clone()), Some(img), Some(tex), Some(anim));
+        app.facts = Some((path.clone(), Arc::default()));
         app.write(path.clone());
         assert!(path.exists(), "{}", app.status);
         assert!(app.anim.is_none() && app.tex.is_none(), "the old frames no longer play, the texture comes from `img`");
+        assert!(app.facts.is_none(), "the info panel reads the saved file again");
         let _ = std::fs::remove_dir_all(dir);
     }
 

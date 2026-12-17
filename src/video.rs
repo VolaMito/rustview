@@ -777,7 +777,7 @@ impl App {
             if level >= 3 && theme::menu_item(ui, t("Tekrarla"), Some(v.repeat), "").clicked() {
                 act = Some(Act::Repeat);
             }
-            for (label, key, a) in [(t("Kareyi kaydet"), "S", Act::Shot), (t("Videoyu döndür"), "", Act::Rotate), (t("Dosya konumunu aç"), "", Act::Reveal)] {
+            for (label, key, a) in [(t("Kareyi kaydet"), "S", Act::Shot), (t("Videoyu döndür"), "", Act::Rotate), (t("Klasörde göster"), "", Act::Reveal)] {
                 if theme::menu_item(ui, label, None, key).clicked() {
                     act = Some(a);
                 }

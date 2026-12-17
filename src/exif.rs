@@ -69,7 +69,9 @@ impl<'a> Tiff<'a> {
     }
 
     fn text(&self, e: &Entry) -> Option<String> {
-        let raw = self.b.get(e.at..e.at + e.count).filter(|_| e.kind == 2)?;
+        (e.kind == 2).then_some(())?;
+        // At most what the panel could use, however long the camera says it is.
+        let raw = self.b.get(e.at..e.at + e.len.min(256))?;
         let raw = &raw[..raw.iter().position(|&c| c == 0).unwrap_or(raw.len())];
         let s: String = String::from_utf8_lossy(raw).trim().chars().take(100).collect();
         (!s.is_empty()).then_some(s)
@@ -194,7 +196,12 @@ pub fn read(exif: &[u8]) -> Facts {
         }
     }
     let (mut lat, mut lon, mut lat_ref, mut lon_ref) = (None, None, None, None);
-    let degrees = |e: &Entry| Some(t.real(e, 0)? + t.real(e, 1)? / 60.0 + t.real(e, 2)? / 3600.0);
+    // Cameras write 0/0 for parts they leave out (often the seconds).
+    let part = |e: &Entry, i| match t.ratio(e, i)? {
+        (0, 0) => Some(0.0),
+        _ => t.real(e, i),
+    };
+    let degrees = |e: &Entry| Some(part(e, 0)? + part(e, 1)? / 60.0 + part(e, 2)? / 3600.0);
     for e in gps.map(|at| t.entries(at)).unwrap_or_default() {
         match e.tag {
             0x0001 => lat_ref = t.text(&e),
@@ -205,7 +212,8 @@ pub fn read(exif: &[u8]) -> Facts {
         }
     }
     let sign = |r: &Option<String>, neg: &str| if r.as_deref() == Some(neg) { -1.0 } else { 1.0 };
-    f.gps = lat.zip(lon).filter(|(a, o)| a.abs() <= 90.0 && o.abs() <= 180.0).map(|(a, o)| (a * sign(&lat_ref, "S"), o * sign(&lon_ref, "W")));
+    // Exactly 0, 0 is a receiver without a fix, not a place in the Atlantic.
+    f.gps = lat.zip(lon).filter(|&(a, o)| a.abs() <= 90.0 && o.abs() <= 180.0 && (a, o) != (0.0, 0.0)).map(|(a, o)| (a * sign(&lat_ref, "S"), o * sign(&lon_ref, "W")));
     f
 }
 
@@ -353,6 +361,23 @@ mod tests {
         b.extend([2, 2, 4, 0, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0, 0xAB, 0xCD]);
         drop_thumbnail(&mut b).unwrap();
         assert!(b.ends_with(&[0, 0]));
+    }
+
+    #[test]
+    fn gps_zero_parts_and_no_fix() {
+        let gps = |lat: &[(u32, u32)], lon: &[(u32, u32)]| {
+            read(&block(true, &[vec![], vec![], vec![(0x0002, 5, 3, rationals(true, lat)), (0x0004, 5, 3, rationals(true, lon))]])).gps
+        };
+        assert_eq!(gps(&[(41, 1), (0, 1), (0, 0)], &[(29, 1), (30, 1), (0, 0)]), Some((41.0, 29.5)), "0/0 seconds count as 0");
+        assert_eq!(gps(&[(0, 1), (0, 1), (0, 1)], &[(0, 1), (0, 0), (0, 0)]), None, "0, 0: no fix");
+        assert_eq!(gps(&[(41, 0), (0, 1), (0, 1)], &[(29, 1), (0, 1), (0, 1)]), None, "41/0 is no number");
+    }
+
+    #[test]
+    fn texts_only_from_text_entries_and_capped() {
+        let long = [vec![b'A'; 1000], vec![0]].concat();
+        assert_eq!(read(&block(true, &[vec![(0x010F, 2, 1001, long.clone())]])).camera, Some("A".repeat(100)));
+        assert_eq!(read(&block(true, &[vec![(0x010F, 7, 1001, long)]])).camera, None, "not ASCII");
     }
 
     #[test]

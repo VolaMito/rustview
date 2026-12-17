@@ -22,16 +22,21 @@ enum Pick {
 /// Opens the file's folder in Explorer with the file selected. On its own thread: COM there, and Explorer may take a
 /// moment. The shell's own call, so commas, spaces and any letters in the path are no concern.
 pub fn reveal(path: &Path) {
+    let dir = path.parent().map(Path::to_path_buf);
     let path = HSTRING::from(path.as_os_str());
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW};
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let item = ILCreateFromPathW(&path);
         if !item.is_null() {
             // No children given: `item` is the file itself, which gets selected in its folder.
             let _ = SHOpenFolderAndSelectItems(item, None, 0);
             ILFree(Some(item));
+        } else if let Some(dir) = dir.filter(|d| d.is_dir()) {
+            // The file is gone meanwhile: its folder at least.
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(dir.as_os_str()), None, None, SW_SHOWNORMAL);
         }
         if com {
             CoUninitialize();
@@ -39,10 +44,17 @@ pub fn reveal(path: &Path) {
     });
 }
 
-/// Windows keeps reading the wallpaper's file: the shown one itself when it is unedited and a type Windows takes,
-/// else a copy of what is on screen (`duvar.png`).
-fn wallpaper_as_is(path: &Path, edited: bool) -> bool {
-    !edited && path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "png", "bmp"].iter().any(|w| e.eq_ignore_ascii_case(w)))
+/// The latest "Duvar kâğıdı yap" click: an earlier one's thread, still writing, neither sets its picture nor reports.
+static WALL_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Held from that check to the wallpaper being set, so a later click cannot set its picture in between.
+static WALL_LOCK: Mutex<()> = Mutex::new(());
+
+fn next_turn() -> u64 {
+    WALL_TURN.fetch_add(1, Relaxed) + 1
+}
+
+fn latest(turn: u64) -> bool {
+    WALL_TURN.load(Relaxed) == turn
 }
 
 /// One label above its value, which can be selected and copied.
@@ -124,7 +136,7 @@ impl App {
     pub(super) fn file_menu(&mut self, resp: &egui::Response) {
         let video = self.on_video();
         let mut pick = None;
-        resp.context_menu(|ui| {
+        let open = resp.context_menu(|ui| {
             ui.set_min_width(240.0);
             let photo = [(Pick::Copy, t("Kopyala"), t("Ctrl+C"))];
             let both = [(Pick::Path, t("Yolu kopyala"), ""), (Pick::Reveal, t("Klasörde göster"), "")];
@@ -146,7 +158,13 @@ impl App {
                 pick = Some(Pick::Delete);
             }
         });
-        let Some(path) = self.path.clone() else { return };
+        if open.is_none() {
+            self.menu_for = None;
+            return;
+        }
+        // The file the menu opened on: another one shown meanwhile (a slow decode landing) is not what was picked for.
+        let opened_on = self.menu_for.get_or_insert_with(|| self.path.clone()).clone();
+        let Some(path) = self.path.clone().filter(|p| Some(p) == opened_on.as_ref()) else { return };
         match pick {
             Some(Pick::Copy) => self.copy(&resp.ctx),
             Some(Pick::Path) => {
@@ -164,36 +182,47 @@ impl App {
         }
     }
 
-    /// Makes the shown photo the desktop wallpaper, on its own thread (a copy may need writing); a toast says how it
-    /// went. Only ever from the user's click: it changes their desktop.
+    /// Makes what is on screen the desktop wallpaper, on its own thread; a toast says how it went. Always a copy
+    /// (`duvar.jpg`), which Windows keeps reading: the file itself may be turned by EXIF, which Windows may ignore.
+    /// Only ever from the user's click: it changes their desktop.
     fn wallpaper(&mut self, ctx: &egui::Context) {
         self.apply_look();
-        let (Some(path), Some(img)) = (&self.path, &self.img) else { return };
-        let copy = (!wallpaper_as_is(path, !self.undo.is_empty())).then(|| (img.clone(), settings::data_dir().map(|d| d.join("duvar.png"))));
-        let (path, ctx) = (path.clone(), ctx.clone());
+        let Some(img) = &self.img else { return };
+        let (img, out, ctx, turn) = (img.clone(), settings::data_dir().map(|d| d.join("duvar.jpg")), ctx.clone(), next_turn());
         let (tx, rx) = mpsc::channel();
         self.wall = Some(rx);
         std::thread::spawn(move || {
-            let set = || -> Result<(), String> {
-                let file = match copy {
-                    None => path,
-                    Some((img, out)) => {
-                        let out = out.ok_or("%APPDATA%")?;
-                        let _ = out.parent().map(std::fs::create_dir_all);
-                        img.save(&out).map_err(|e| e.to_string())?;
-                        out
-                    }
-                };
+            let set = || -> Result<bool, String> {
+                use image::buffer::ConvertBuffer;
+                let out = out.ok_or("%APPDATA%")?;
+                let _ = out.parent().map(std::fs::create_dir_all);
+                // Its own name per click, renamed onto `duvar.jpg` only by the latest.
+                let tmp = out.with_extension(format!("{turn}.tmp"));
+                let file = std::fs::File::create(&tmp).map(std::io::BufWriter::new).map_err(|e| e.to_string());
+                let encoder = file.map(|f| image::codecs::jpeg::JpegEncoder::new_with_quality(f, 95));
+                let written = encoder.and_then(|e| ConvertBuffer::<image::RgbImage>::convert(&img).write_with_encoder(e).map_err(|e| e.to_string()));
+                let _guard = WALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if written.is_err() || !latest(turn) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return written.map(|()| false);
+                }
+                std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
                 use windows::Win32::UI::WindowsAndMessaging::*;
-                let file = HSTRING::from(file.as_os_str());
+                let file = HSTRING::from(out.as_os_str());
+                // The same path again: SPIF_SENDCHANGE makes Windows read the file anew.
                 let flags = SPIF_UPDATEINIFILE | SPIF_SENDCHANGE;
-                unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(file.as_ptr() as *mut _), flags) }.map_err(|e| e.message())
+                unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(file.as_ptr() as *mut _), flags) }.map_err(|e| e.message())?;
+                Ok(true)
             };
-            let _ = tx.send(match set() {
-                Ok(()) => t("Duvar kâğıdı ayarlandı").to_owned(),
+            let said = match set() {
+                Ok(false) => return,
+                Ok(true) => t("Duvar kâğıdı ayarlandı").to_owned(),
                 Err(e) => t!("Duvar kâğıdı ayarlanamadı: {}", e),
-            });
-            ctx.request_repaint();
+            };
+            if latest(turn) {
+                let _ = tx.send(said);
+                ctx.request_repaint();
+            }
         });
     }
 }
@@ -203,10 +232,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wallpaper_uses_the_file_only_when_windows_can_keep_it() {
-        assert!(wallpaper_as_is(Path::new(r"C:\a\b.JPG"), false) && wallpaper_as_is(Path::new("b.png"), false) && wallpaper_as_is(Path::new("b.bmp"), false));
-        assert!(!wallpaper_as_is(Path::new("b.jpg"), true), "edited: the copy shows the edits");
-        assert!(!wallpaper_as_is(Path::new("b.webp"), false) && !wallpaper_as_is(Path::new("b.gif"), false) && !wallpaper_as_is(Path::new("b"), false));
-        assert!(!wallpaper_as_is(Path::new("b.HEIC"), false) && !wallpaper_as_is(Path::new("b.avif"), false), "a PNG copy");
+    fn only_the_latest_wallpaper_click_counts() {
+        let (first, second) = (next_turn(), next_turn());
+        assert!(!latest(first) && latest(second));
     }
 }

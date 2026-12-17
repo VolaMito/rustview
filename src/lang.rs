@@ -412,7 +412,6 @@ const ROWS: &[[&str; 5]] = &[
     ["Diğer", "More", "Mehr", "Más", "Plus"],
     ["Kareyi kaydet", "Save frame", "Bild speichern", "Guardar fotograma", "Enregistrer l’image"],
     ["Videoyu döndür", "Rotate video", "Video drehen", "Girar vídeo", "Faire pivoter la vidéo"],
-    ["Dosya konumunu aç", "Open file location", "Dateispeicherort öffnen", "Abrir ubicación del archivo", "Ouvrir l’emplacement du fichier"],
     ["Delete", "Delete", "Entf", "Supr", "Suppr"],
     ["Tam ekrandan çık (F)", "Exit full screen (F)", "Vollbild beenden (F)", "Salir de pantalla completa (F)", "Quitter le plein écran (F)"],
     ["Tam ekran (F)", "Full screen (F)", "Vollbild (F)", "Pantalla completa (F)", "Plein écran (F)"],
