@@ -67,6 +67,7 @@ fr.DeleteSettings=Supprimer aussi les paramètres de rustview et sa liste de fic
 ; Left by the in-app updater.
 Type: files; Name: "{app}\rustview.old"
 Type: files; Name: "{app}\rustview.new"
+Type: files; Name: "{app}\rustview.part"
 
 [Files]
 Source: "..\target\release\rustview.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -94,6 +95,7 @@ Filename: "{app}\rustview.exe"; Parameters: "--unregister"; Flags: runhidden wai
 [UninstallDelete]
 Type: files; Name: "{app}\rustview.old"
 Type: files; Name: "{app}\rustview.new"
+Type: files; Name: "{app}\rustview.part"
 
 [Code]
 function HasSettings: Boolean;

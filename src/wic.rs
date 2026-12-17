@@ -3,16 +3,13 @@
 use crate::lang::t;
 use image::RgbaImage;
 use std::path::Path;
-use windows::Win32::Foundation::{E_OUTOFMEMORY, GENERIC_READ, WINCODEC_ERR_BADIMAGE, WINCODEC_ERR_COMPONENTNOTFOUND, WINCODEC_ERR_IMAGESIZEOUTOFRANGE};
+use windows::Win32::Foundation::{E_OUTOFMEMORY, GENERIC_READ, WINCODEC_ERR_BADIMAGE, WINCODEC_ERR_IMAGESIZEOUTOFRANGE};
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::core::{HRESULT, HSTRING};
 
 /// What opens through here (`hif`: Canon's HEIF); `EXTS` in main.rs lists them too.
 pub const EXTS: [&str; 4] = ["heic", "heif", "hif", "avif"];
-
-/// Media Foundation's "no decoder for this video format": the HEIF decoder is there, the HEVC or AV1 one is not.
-const MF_E_TOPO_CODEC_NOT_FOUND: HRESULT = HRESULT(0xC00D5212_u32 as i32);
 
 pub fn wanted(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.iter().any(|w| e.eq_ignore_ascii_case(w)))
@@ -21,18 +18,45 @@ pub fn wanted(path: &Path) -> bool {
 /// The file's pixels, or why not in the UI language.
 pub fn decode(path: &Path) -> Result<RgbaImage, String> {
     pixels(path).map_err(|e| {
-        let mut head = [0; 12];
-        let _ = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
-        message(e.code(), &head)
+        use std::io::Read;
+        let mut head = Vec::new();
+        let _ = std::fs::File::open(path).and_then(|f| f.take(64).read_to_end(&mut head));
+        let named_avif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("avif"));
+        message(e.code(), &head, named_avif)
     })
+}
+
+/// WIC's factory and the file's first frame.
+fn open(path: &Path) -> windows::core::Result<(IWICImagingFactory, IWICBitmapFrameDecode)> {
+    unsafe {
+        // Once per thread; one started already, in either mode, serves as well. Apartment-threaded: this may be the
+        // UI thread ("Resim ekle", a save), whose dialogs need that mode.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let frame = factory.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        Ok((factory, frame))
+    }
+}
+
+/// The file's ICC profile, for a save to keep (read then, not when the photo opens); RGB ones only, as `metadata`.
+pub fn icc(path: &Path) -> Option<Vec<u8>> {
+    unsafe {
+        let (factory, frame) = open(path).ok()?;
+        let mut n = 0;
+        frame.GetColorContexts(&mut [], &mut n).ok()?;
+        let mut contexts: Vec<_> = (0..n.min(8)).map(|_| factory.CreateColorContext().ok().map(Some)).collect::<Option<_>>()?;
+        frame.GetColorContexts(&mut contexts, &mut n).ok()?;
+        let context = contexts.into_iter().flatten().find(|c| c.GetType().is_ok_and(|t| t == WICColorContextProfile))?;
+        let (mut buf, mut len) = (vec![0; 4 << 20], 0);
+        context.GetProfileBytes(&mut buf, &mut len).ok()?;
+        buf.truncate(len as usize);
+        Some(buf).filter(|icc| icc.get(16..20) == Some(b"RGB ".as_slice()))
+    }
 }
 
 fn pixels(path: &Path) -> windows::core::Result<RgbaImage> {
     unsafe {
-        // Once per thread; one started already, in either mode, serves as well.
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let frame = factory.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        let (factory, frame) = open(path)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
         if w == 0 || h == 0 {
@@ -50,19 +74,24 @@ fn pixels(path: &Path) -> windows::core::Result<RgbaImage> {
     }
 }
 
-/// What the user reads for a failed decode: `code` from WIC, `head` the file's first 12 bytes, where a HEIF file
-/// (AVIF too) has its `ftyp` box and brand.
-fn message(code: HRESULT, head: &[u8; 12]) -> String {
-    let heif = &head[4..8] == b"ftyp";
-    let missing = heif && (code == WINCODEC_ERR_COMPONENTNOTFOUND || code == MF_E_TOPO_CODEC_NOT_FOUND);
+/// What the user reads for a failed decode: `code` from WIC, `head` the file's first bytes, where a HEIF file (AVIF
+/// too) has its `ftyp` box. Any other failure of a HEIF file is taken for a missing codec: which code Windows gives
+/// depends on which of the extensions is missing.
+fn message(code: HRESULT, head: &[u8], named_avif: bool) -> String {
     match code {
-        _ if missing && matches!(&head[8..12], b"avif" | b"avis") => t("Windows'a Microsoft Store'dan \"AV1 Video Extension\" kurulmalı").to_owned(),
-        _ if missing => t("Windows'a Microsoft Store'dan \"HEIF Image Extensions\" ve \"HEVC Video Extensions\" kurulmalı").to_owned(),
         WINCODEC_ERR_IMAGESIZEOUTOFRANGE | E_OUTOFMEMORY => t("fotoğraf açılamayacak kadar büyük").to_owned(),
         // Windows' file errors (not found, no access) in Windows' language, as for the other types.
         c if c.0 as u32 >> 16 == 0x8007 => windows::core::Error::from_hresult(c).message(),
-        _ => t("dosya bozuk ya da eksik").to_owned(),
+        _ if head.get(4..8) != Some(b"ftyp") => t("dosya bozuk ya da eksik").to_owned(),
+        _ if named_avif || av1(head) => t("Windows'a Microsoft Store'dan \"AV1 Video Extension\" kurulmalı").to_owned(),
+        _ => t("Windows'a Microsoft Store'dan \"HEIF Image Extensions\" ve \"HEVC Video Extensions\" kurulmalı").to_owned(),
     }
+}
+
+/// AVIF by the brands of the `ftyp` box at the start of `head`: the major one or a compatible one.
+fn av1(head: &[u8]) -> bool {
+    let size = head.get(..4).map_or(0, |s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize);
+    head.get(8..size.min(head.len())).unwrap_or_default().chunks_exact(4).any(|b| b == b"avif" || b == b"avis")
 }
 
 #[cfg(test)]
@@ -108,19 +137,41 @@ mod tests {
     }
 
     #[test]
+    fn the_color_profile_comes_along() {
+        use image::ImageEncoder;
+        // Windows' own sRGB profile, put into a PNG, which WIC reads through the same calls as a HEIC's.
+        let Ok(profile) = std::fs::read(r"C:\Windows\System32\spool\drivers\color\sRGB Color Space Profile.icm") else { return };
+        let dir = folder("icc");
+        let mut encoder = image::codecs::png::PngEncoder::new(std::fs::File::create(dir.join("a.png")).unwrap());
+        encoder.set_icc_profile(profile.clone()).unwrap();
+        encoder.write_image(&[9; 4 * 4 * 3], 4, 4, image::ExtendedColorType::Rgb8).unwrap();
+        assert!(icc(&dir.join("a.png")) == Some(profile));
+        RgbaImage::new(2, 2).save(dir.join("b.png")).unwrap();
+        assert_eq!(icc(&dir.join("b.png")), None, "none there");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn broken_or_codecless_files_are_worded() {
         let dir = folder("garbage");
         std::fs::write(dir.join("a.heic"), b"not an image at all").unwrap();
         assert_eq!(decode(&dir.join("a.heic")), Err(t("dosya bozuk ya da eksik").to_owned()));
         assert!(decode(&dir.join("yok.heic")).is_err_and(|e| !e.is_empty() && e != t("dosya bozuk ya da eksik")), "Windows' file error");
         let _ = std::fs::remove_dir_all(dir);
-        let heic = b"\0\0\0\x18ftypheic";
-        let avif = b"\0\0\0\x18ftypavif";
-        let (heif_msg, av1_msg) = (message(WINCODEC_ERR_COMPONENTNOTFOUND, heic), message(WINCODEC_ERR_COMPONENTNOTFOUND, avif));
+        use windows::Win32::Foundation::{E_ACCESSDENIED, WINCODEC_ERR_COMPONENTNOTFOUND};
+        let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
+        let (heif_msg, av1_msg) = (message(WINCODEC_ERR_COMPONENTNOTFOUND, heic, false), message(WINCODEC_ERR_COMPONENTNOTFOUND, b"\0\0\0\x0cftypavif", false));
         assert!(heif_msg.contains("HEIF Image Extensions") && heif_msg.contains("HEVC Video Extensions") && av1_msg.contains("AV1 Video Extension"));
-        assert_eq!(message(MF_E_TOPO_CODEC_NOT_FOUND, heic), heif_msg, "HEIF decoder there, HEVC missing");
-        assert_eq!(message(WINCODEC_ERR_COMPONENTNOTFOUND, b"not a heif!!"), t("dosya bozuk ya da eksik"), "named .heic, but no HEIF");
-        assert_eq!(message(WINCODEC_ERR_IMAGESIZEOUTOFRANGE, heic), t("fotoğraf açılamayacak kadar büyük"));
+        // Whatever Windows says when only the video codec is missing (MF_E_TOPO_CODEC_NOT_FOUND, E_FAIL, …).
+        for code in [HRESULT(0xC00D5212_u32 as i32), E_FAIL, WINCODEC_ERR_BADIMAGE] {
+            assert_eq!(message(code, heic, false), heif_msg, "{code:?}");
+        }
+        assert_eq!(message(E_FAIL, b"\0\0\0\x18ftypmif1\0\0\0\0mif1avif", false), av1_msg, "AVIF among the compatible brands");
+        assert_eq!(message(E_FAIL, b"\0\0\0\x10ftypmif1\0\0\0\0avif", false), heif_msg, "past the box: not a brand");
+        assert_eq!(message(E_FAIL, heic, true), av1_msg, "named .avif");
+        assert_eq!(message(WINCODEC_ERR_COMPONENTNOTFOUND, b"not a heif!!", false), t("dosya bozuk ya da eksik"), "named .heic, but no HEIF");
+        assert_eq!(message(WINCODEC_ERR_IMAGESIZEOUTOFRANGE, heic, false), t("fotoğraf açılamayacak kadar büyük"));
+        assert!(message(E_ACCESSDENIED, heic, false) != heif_msg, "a file error is told as such");
     }
 
     /// A HEIC made by Windows' own HEIF encoder; Err where the HEIF or HEVC extension is not installed.
@@ -128,7 +179,7 @@ mod tests {
         // 64×32, red on the left, blue on the right, in BGRA.
         let px: Vec<u8> = (0..64 * 32).flat_map(|i| if i % 64 < 32 { [0, 0, 255, 255] } else { [255, 0, 0, 255] }).collect();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let bitmap = f.CreateBitmapFromMemory(64, 32, &GUID_WICPixelFormat32bppBGRA, 64 * 4, &px)?;
             let stream = f.CreateStream()?;
@@ -158,6 +209,9 @@ mod tests {
         assert_eq!(img.dimensions(), (64, 32));
         let near = |p: &image::Rgba<u8>, want: [u8; 3]| p.0.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 40);
         assert!(near(img.get_pixel(4, 16), [255, 0, 0]) && near(img.get_pixel(60, 16), [0, 0, 255]), "{:?} {:?}", img.get_pixel(4, 16), img.get_pixel(60, 16));
+        // By its content, also named as a JPEG.
+        std::fs::copy(&path, dir.join("b.jpg")).unwrap();
+        assert!(crate::load(&dir.join("b.jpg"), false).is_ok_and(|(i, ..)| i == img));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

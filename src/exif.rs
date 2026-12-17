@@ -119,7 +119,8 @@ pub fn drop_thumbnail(exif: &mut [u8]) -> Option<()> {
         wipe.extend(sub.map(|at| t.entries(at)).unwrap_or_default().iter().filter(|e| e.tag == 0x927C).map(|e| e.at..e.at + e.len));
         (link, wipe)
     };
-    for range in wipe {
+    // A crafted offset into the header or IFD0 would wipe the block's own structure.
+    for range in wipe.into_iter().filter(|r| r.start >= link + 4) {
         exif[range].fill(0);
     }
     exif.get_mut(link..link.checked_add(4)?)?.fill(0);
@@ -359,8 +360,14 @@ mod tests {
         b[link..link + 4].copy_from_slice(&ifd1.to_le_bytes());
         b.extend([2, 0, 1, 2, 4, 0, 1, 0, 0, 0].iter().chain(&(ifd1 + 30).to_le_bytes()));
         b.extend([2, 2, 4, 0, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0, 0xAB, 0xCD]);
+        let mut header = b.clone();
         drop_thumbnail(&mut b).unwrap();
         assert!(b.ends_with(&[0, 0]));
+        // A thumbnail said to start at the block's own header: left alone.
+        let at = header.len() - 18 - 4;
+        header[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        drop_thumbnail(&mut header).unwrap();
+        assert!(header.starts_with(b"II*\0\x08\0\0\0") && read(&header).camera.as_deref() == Some("Canon"));
     }
 
     #[test]

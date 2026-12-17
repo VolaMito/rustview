@@ -426,10 +426,15 @@ fn run(get: Get, exe: &Path, have: [u64; 3]) -> Result<Outcome, String> {
     if !gone() {
         let _ = std::fs::remove_file(&new);
     }
+    // Downloaded as `.part` and renamed to `.new` only once verified and on disk, so a `.new` is always verified.
+    let part = exe.with_extension("part");
+    let _ = std::fs::remove_file(&part);
     // Exclusive, next to the exe: nobody else writes or reads it until it is verified and renamed.
-    let file = if dev(exe) { None } else { std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&new).ok() };
+    let file = if dev(exe) { None } else { std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&part).ok() };
     let Some(file) = file else { return Ok(Outcome::Available(r.tag)) };
-    let result = download(get, &r, file).and_then(|()| swap(exe, &new));
+    let downloaded = download(get, &r, file).and_then(|()| std::fs::rename(&part, &new).map_err(|e| format!("rename .part: {e}")));
+    let _ = std::fs::remove_file(&part);
+    let result = downloaded.and_then(|()| swap(exe, &new));
     if result.is_err() && !gone() {
         let _ = std::fs::remove_file(&new);
     }
@@ -526,7 +531,7 @@ pub fn start(ctx: &egui::Context) -> bool {
         // After the start's own work, and after the version that restarted into this one has exited.
         std::thread::sleep(Duration::from_secs(30));
         // Left by the update this version came from, or by a try that died half way.
-        for ext in ["old", "new"] {
+        for ext in ["old", "new", "part"] {
             let _ = std::fs::remove_file(exe.with_extension(ext));
         }
         loop {
@@ -858,12 +863,12 @@ mod tests {
     #[test]
     fn unwritable_folder_or_busy_old_leaves_the_exe() {
         let exe = install("locked");
-        // `.new` that cannot be made (here a folder in its way, as a read-only install would refuse it): only reported.
-        std::fs::create_dir(exe.with_extension("new")).unwrap();
+        // `.part` that cannot be made (here a folder in its way, as a read-only install would refuse it): only reported.
+        std::fs::create_dir(exe.with_extension("part")).unwrap();
         let net = Net::release("v0.2.0", b"MZ new", sums_of(b"MZ new"));
         assert_eq!(run(&|u, c| net.get(u, c), &exe, [0, 1, 0]), Ok(Outcome::Available("v0.2.0".into())));
         assert_eq!(net.asked.borrow().len(), 1, "nothing downloaded");
-        std::fs::remove_dir(exe.with_extension("new")).unwrap();
+        std::fs::remove_dir(exe.with_extension("part")).unwrap();
         // An `.old` still running (held open without delete sharing): the swap fails and is undone.
         std::fs::write(exe.with_extension("old"), b"MZ older").unwrap();
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(exe.with_extension("old")).unwrap();
@@ -894,6 +899,12 @@ mod tests {
         assert_eq!(std::fs::read(exe.with_extension("new")).unwrap(), b"MZ new");
         assert_eq!(run(&|u, c| net.get(u, c), &exe, [0, 1, 0]), Ok(Outcome::Installed("v0.2.0".into())));
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new");
+        // No exe and a download that fails its check: nothing is left that a later run would put in place.
+        std::fs::remove_file(&exe).unwrap();
+        let _ = std::fs::remove_file(exe.with_extension("old"));
+        let evil = Net::release("v0.3.0", b"MZ evil", sums_of(b"MZ other"));
+        assert!(run(&|u, c| evil.get(u, c), &exe, [0, 2, 0]).is_err());
+        assert!(files(&exe).is_empty(), "{:?}", files(&exe));
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
 

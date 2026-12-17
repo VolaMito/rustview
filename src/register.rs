@@ -197,12 +197,18 @@ pub fn heal() {
         .is_some_and(|d| path.parent().is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(std::path::Path::new(&d).join(r"Programs\rustview"))));
     let open = get(REGISTERED, NAMES.value).and_then(|_| get(&format!(r"Software\Classes\{}\shell\open\command", NAMES.image), ""));
     let (files, run) = stale(open.as_deref(), get(RUN, NAMES.value).as_deref(), &exe, installed, |p| p.exists());
-    if files {
+    if files || outdated(open.as_deref(), &exe, get) {
         let _ = register();
     }
     if run {
         let _ = set_autostart(true);
     }
+}
+
+/// Registered to this `exe` (the stored open command), but some value `register` writes is missing or different, as
+/// after an update that opens new types: written again. Not registered stays so.
+fn outdated(open: Option<&str>, exe: &str, read: impl Fn(&str, &str) -> Option<String>) -> bool {
+    open == Some(command(exe, false).as_str()) && values(exe).iter().any(|(key, name, data)| read(key, name).as_ref() != Some(data))
 }
 
 /// Whether the stored open command (None: not registered) and Run value (None: no autostart) point elsewhere than
@@ -272,6 +278,21 @@ mod tests {
         assert_eq!(stale(Some(&command(installed, false)), Some(&run), installed, true, |_| true), (false, true));
         assert_eq!(stale(Some("rustview.exe %1"), None, stray, false, |_| true), (true, false), "not ours: rewritten");
         heal();
+    }
+
+    #[test]
+    fn new_types_are_added_to_an_existing_registration() {
+        let exe = r"C:\Users\a\AppData\Local\Programs\rustview\rustview.exe";
+        let open = command(exe, false);
+        let all = values(exe);
+        let has = |skip: &str| {
+            let v: Vec<_> = all.iter().filter(|(k, n, _)| !k.contains(skip) && !n.contains(skip)).cloned().collect();
+            move |k: &str, n: &str| v.iter().find(|(vk, vn, _)| vk == k && vn == n).map(|(_, _, d)| d.clone())
+        };
+        assert!(!outdated(Some(&open), exe, has("nothing skipped")), "all there");
+        assert!(outdated(Some(&open), exe, has(".heic")), "the update's new type is missing");
+        assert!(!outdated(None, exe, has(".heic")), "turned off stays off");
+        assert!(!outdated(Some(&command(r"D:\other\rustview.exe", false)), exe, has(".heic")), "another copy's: `stale` decides");
     }
 
     #[test]

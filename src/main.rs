@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use theme::{Btn, icon_button};
 
 /// What the decoders really open (the format is read from the content); also what `register` claims. The last four
-/// open through Windows' own decoders (`wic::EXTS`) and cannot be saved to.
+/// (`wic::EXTS`) are HEIF containers, which Windows' own decoders open, and cannot be saved to.
 const EXTS: [&str; 11] = ["jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "heic", "heif", "hif", "avif"];
 /// Memory the undo history may use; the latest step is kept even past it.
 const UNDO_BYTES: usize = 256 << 20;
@@ -263,17 +263,24 @@ fn monitor_scale(x: i32, y: i32) -> Option<f32> {
     Some(dpi as f32 / 96.0)
 }
 
-/// Decodes with the EXIF rotation applied, so phone photos are upright.
-fn decode(path: &Path) -> image::ImageResult<RgbaImage> {
-    let bytes = std::fs::read(path)?;
+/// Decodes with the EXIF rotation applied, so phone photos are upright; why not, in the UI language.
+fn decode(path: &Path) -> Result<RgbaImage, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    // A HEIF container (HEIC, AVIF) by its content, whatever its name: Windows' decoders (`wic`) take it.
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return wic::decode(path);
+    }
     if let Some(img) = jpeg(&bytes) {
         return Ok(img);
     }
-    let mut decoder = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
-    let orientation = decoder.orientation()?;
-    let mut img = DynamicImage::from_decoder(decoder)?;
-    img.apply_orientation(orientation);
-    Ok(img.into_rgba8())
+    let decode = || -> image::ImageResult<RgbaImage> {
+        let mut decoder = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+        let orientation = decoder.orientation()?;
+        let mut img = DynamicImage::from_decoder(decoder)?;
+        img.apply_orientation(orientation);
+        Ok(img.into_rgba8())
+    };
+    decode().map_err(why)
 }
 
 /// The ICC profile and EXIF of `path`, for a save to keep. The pixels were turned upright on decode, so EXIF's
@@ -281,7 +288,8 @@ fn decode(path: &Path) -> image::ImageResult<RgbaImage> {
 fn metadata(path: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     // The file may have been replaced by a broken one since it opened: a decoder panic must not lose the edits.
     std::panic::catch_unwind(|| {
-        let Some(mut decoder) = decoder(path) else { return (None, None) };
+        // Not one `image` reads (a HEIC): Windows' decoder gives its profile; its EXIF is not read (known gap).
+        let Some(mut decoder) = decoder(path) else { return (wic::icc(path), None) };
         let exif = decoder.exif_metadata().ok().flatten().and_then(|mut exif| {
             let _ = image::metadata::Orientation::remove_from_exif_chunk(&mut exif);
             exif::drop_thumbnail(&mut exif)?;
@@ -435,8 +443,7 @@ impl Loader {
 /// for OpenGL anyway, and uploading the stand-in first shows the photo ~12 ms (12 MP) to ~30 ms (24 MP) sooner.
 fn load(path: &Path, early: bool) -> Decoded {
     // A decoder bug in one broken file must not take the app down; the panic hook still logs it.
-    // HEIC and the like by their extension, so no other type ever touches COM.
-    let decoded = std::panic::catch_unwind(|| if wic::wanted(path) { wic::decode(path) } else { decode(path).map_err(why) });
+    let decoded = std::panic::catch_unwind(|| decode(path));
     bench::stamp("decoded");
     let img = decoded.map_err(|_| t("çözücü hata verdi").to_owned())??;
     let (w, h) = img.dimensions();
@@ -635,7 +642,7 @@ fn checked<D: ImageDecoder>(mut d: D) -> Option<D> {
     d.set_limits(image::Limits::default()).ok()?;
     let (w, h) = d.dimensions();
     let upright = d.orientation().ok()? == image::metadata::Orientation::NoTransforms;
-    (upright && w as u64 * h as u64 * 4 * 2 <= UNDO_BYTES as u64).then_some(d)
+    (upright && (w as u64 * h as u64).saturating_mul(8) <= UNDO_BYTES as u64).then_some(d)
 }
 
 /// The frame shown `t` ms into a looping animation with these delays, and the ms until the next one.
@@ -2140,6 +2147,21 @@ mod tests {
         // The info panel reads the same block: no camera facts in it, but the file's time.
         let (modified, facts) = details(&dir.join("b.jpg"));
         assert!(modified.is_some_and(|m| m.contains(':')) && facts == exif::Facts::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_content_picks_the_decoder_not_the_name() {
+        let dir = folder("sniff");
+        let mut bytes = Vec::new();
+        image::RgbImage::from_pixel(20, 10, image::Rgb([200, 30, 30])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
+        // Orientation 6 (turn 90° clockwise), as in `jpeg_fast_path_matches_image_and_turns_by_exif`.
+        bytes.splice(2..2, b"\xFF\xE1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".iter().copied());
+        std::fs::write(dir.join("a.heic"), &bytes).unwrap();
+        let Ok((img, ..)) = load(&dir.join("a.heic"), false) else { panic!("a JPEG named .heic opens") };
+        assert_eq!(img.dimensions(), (10, 20), "turned by its EXIF");
+        std::fs::write(dir.join("b.jpg"), b"not an image at all").unwrap();
+        assert_eq!(load(&dir.join("b.jpg"), false).err().as_deref(), Some(t("bu dosya türü desteklenmiyor")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
