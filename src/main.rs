@@ -1855,8 +1855,9 @@ impl eframe::App for App {
         // until it is clicked the toast says so once.
         if update::ready() && self.owner && !self.quit {
             let asked = update::wants_restart();
-            // Not under a cut still saving in the background (the restart would cancel it), unless the cut is stuck.
-            let free = self.video.cutting.as_ref().is_none_or(|c| c.heard.elapsed() > video::STUCK);
+            // Not under a cut still saving in the background (the restart would cancel it), unless the cut is stuck
+            // reading. A write is silent until it ends, however long it takes on a slow disk.
+            let free = self.video.cutting.as_ref().is_none_or(|c| !c.writing.load(Relaxed) && c.heard.elapsed() > video::STUCK);
             if self.hidden && free || asked {
                 update::restart_later(asked);
                 self.quit = true;

@@ -487,9 +487,9 @@ fn filled(t: f64, [a, b]: [f64; 2]) -> f64 {
 }
 
 /// Bytes a cut takes on each of its two disks (the cache, then the file): the span's share of the source, a tenth more.
-fn need(size: u64, [a, b]: [f64; 2], dur: Option<f64>) -> u64 {
-    let share = dur.filter(|d| *d > 0.0).map_or(1.0, |d| ((b.min(d) - a) / d).clamp(0.0, 1.0));
-    (size as f64 * share * 1.1) as u64
+/// None without a length (then the check after the write is what catches a full disk).
+fn need(size: u64, [a, b]: [f64; 2], dur: Option<f64>) -> Option<u64> {
+    dur.filter(|d| *d > 0.0).map(|d| (size as f64 * ((b.min(d) - a) / d).clamp(0.0, 1.0) * 1.1) as u64)
 }
 
 /// What a cut needing `n` bytes misses, given the cache's and the folder's (volume, free bytes): None when both fit.
@@ -578,9 +578,8 @@ fn cut_with(m: Mpv, src: &Path, size: u64, [a, b]: [f64; 2], aid: &str, sid: &st
             mpv::EV_PLAYBACK_RESTART => {
                 if !restarted {
                     dur = m.get("duration").and_then(|d| d.parse::<f64>().ok());
-                    let n = need(size, [a, b], dur);
                     let dir = src.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                    if let (Some(cache), Some(here)) = (disk(&std::env::temp_dir()), disk(dir))
+                    if let (Some(n), Some(cache), Some(here)) = (need(size, [a, b], dur), disk(&std::env::temp_dir()), disk(dir))
                         && let Some(want) = short(n, cache, here)
                     {
                         return Err(t!("diskte yeterli yer yok ({} gerekli)", size_text(want)));
@@ -662,7 +661,7 @@ fn length(m: Mpv, file: &Path, cancel: &AtomicBool) -> Option<f64> {
         match unsafe { (*(api().mpv_wait_event)(m.0, 0.1)).event_id } {
             mpv::EV_START_FILE => started = true,
             mpv::EV_END_FILE if started => return None,
-            mpv::EV_PLAYBACK_RESTART => {
+            mpv::EV_PLAYBACK_RESTART if started => {
                 let got = m.get("duration").and_then(|d| d.parse().ok());
                 m.command(&["stop"]);
                 let until = Instant::now() + Duration::from_secs(5);
@@ -678,18 +677,27 @@ fn length(m: Mpv, file: &Path, cancel: &AtomicBool) -> Option<f64> {
 
 /// Gives the checked cut its name beside the source, never over a file that appeared since `beside` looked.
 fn settle(tmp: &Path, src: &Path, label: &str) -> Result<PathBuf, String> {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION};
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     let ext = tmp.extension().unwrap_or_default().to_string_lossy();
-    let mut why = String::new();
-    for _ in 0..10 {
+    let (mut why, mut busy) = (String::new(), 0);
+    for _ in 0..15 {
         let out = beside(src, label, &ext);
         // Without MOVEFILE_REPLACE_EXISTING: a name taken in between fails instead of being replaced.
         let r = unsafe { MoveFileExW(&windows::core::HSTRING::from(tmp), &windows::core::HSTRING::from(out.as_path()), MOVE_FILE_FLAGS(0)) };
-        match r.map_err(std::io::Error::from) {
-            Ok(()) => return Ok(out),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => why = e.to_string(),
-            Err(e) => return Err(e.to_string()),
+        let Err(e) = r else { return Ok(out) };
+        let is = |code: windows::Win32::Foundation::WIN32_ERROR| e.code() == code.to_hresult();
+        why = e.message();
+        if is(ERROR_ALREADY_EXISTS) || is(ERROR_FILE_EXISTS) {
+            continue;
         }
+        // Explorer's thumbnailer or an antivirus may hold the fresh file for a moment.
+        if (is(ERROR_SHARING_VIOLATION) || is(ERROR_ACCESS_DENIED)) && busy < 5 {
+            busy += 1;
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        break;
     }
     Err(why)
 }
@@ -1579,9 +1587,9 @@ mod tests {
     #[test]
     fn cut_space_length_and_temp_names() {
         let gb = 1u64 << 30;
-        assert_eq!(need(gb, [10.0, 35.0], Some(100.0)), (gb as f64 * 0.25 * 1.1) as u64);
-        assert_eq!(need(gb, [90.0, 500.0], Some(100.0)), (gb as f64 * 0.1 * 1.1) as u64, "up to the end");
-        assert_eq!(need(gb, [10.0, 35.0], None), (gb as f64 * 1.1) as u64, "length unknown: the whole file");
+        assert_eq!(need(gb, [10.0, 35.0], Some(100.0)), Some((gb as f64 * 0.25 * 1.1) as u64));
+        assert_eq!(need(gb, [90.0, 500.0], Some(100.0)), Some((gb as f64 * 0.1 * 1.1) as u64), "up to the end");
+        assert_eq!(need(gb, [10.0, 35.0], None), None, "length unknown: not checked");
         let at = |volume: &str, free: u64| (volume.to_owned(), free);
         assert_eq!(short(100, at("c:\\", 150), at("c:\\", 150)), Some(200), "one disk holds cache and file");
         assert_eq!(short(100, at("c:\\", 200), at("c:\\", 200)), None);
@@ -1611,6 +1619,24 @@ mod tests {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
         assert_eq!(siblings(&dir.join("a.jpg")), [dir.join("a.jpg"), dir.join("v.mp4")]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_checked_cut_never_lands_on_a_taken_name() {
+        let dir = std::env::temp_dir().join(format!("rustview-ad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, tmp) = (dir.join("v.mp4"), dir.join("v 0.02-0.06.rustview-tmp.mp4"));
+        std::fs::write(dir.join("v 0.02-0.06.mp4"), b"first").unwrap();
+        std::fs::write(&tmp, b"cut").unwrap();
+        assert_eq!(settle(&tmp, &src, "0.02-0.06"), Ok(dir.join("v 0.02-0.06 (2).mp4")));
+        assert_eq!(std::fs::read(dir.join("v 0.02-0.06 (2).mp4")).unwrap(), b"cut");
+        assert_eq!(std::fs::read(dir.join("v 0.02-0.06.mp4")).unwrap(), b"first");
+        assert!(!tmp.exists());
+        // Gone meanwhile: Windows' own words, not a raw HRESULT.
+        let why = settle(&tmp, &src, "0.02-0.06").unwrap_err();
+        assert!(!why.is_empty() && !why.contains("os error"), "{why}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
