@@ -6,7 +6,9 @@ mod lang;
 mod background;
 mod bench;
 mod edit;
+mod exif;
 mod home;
+mod menu;
 mod instance;
 mod mpv;
 mod register;
@@ -277,12 +279,10 @@ fn decode(path: &Path) -> image::ImageResult<RgbaImage> {
 fn metadata(path: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     // The file may have been replaced by a broken one since it opened: a decoder panic must not lose the edits.
     std::panic::catch_unwind(|| {
-        let Some(mut decoder) = ImageReader::open(path).and_then(|r| r.with_guessed_format()).ok().and_then(|r| r.into_decoder().ok()) else {
-            return (None, None);
-        };
+        let Some(mut decoder) = decoder(path) else { return (None, None) };
         let exif = decoder.exif_metadata().ok().flatten().and_then(|mut exif| {
             let _ = image::metadata::Orientation::remove_from_exif_chunk(&mut exif);
-            drop_thumbnail(&mut exif)?;
+            exif::drop_thumbnail(&mut exif)?;
             Some(exif)
         });
         // What we write is always RGB(A): a CMYK or gray profile would describe other pixels.
@@ -292,23 +292,38 @@ fn metadata(path: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     .unwrap_or_default()
 }
 
-/// Unlinks IFD1 from a TIFF-headed EXIF block: it holds the camera's thumbnail of the photo before any edit, where
-/// a face blurred or cropped away would still show. None when the block is not readable that far (then it is not kept).
-fn drop_thumbnail(exif: &mut [u8]) -> Option<()> {
-    let little = match exif.get(..4)? {
-        b"II*\0" => true,
-        b"MM\0*" => false,
-        _ => return None,
-    };
-    let num = |at: usize, len: usize| {
-        let b = exif.get(at..at.checked_add(len)?)?;
-        Some(b.iter().enumerate().fold(0usize, |n, (i, &v)| n | (v as usize) << (8 * if little { i } else { len - 1 - i })))
-    };
-    let ifd0 = num(4, 4)?;
-    // The 4-byte link to IFD1 follows IFD0's entry count and its 12-byte entries.
-    let link = ifd0.checked_add(2 + 12 * num(ifd0, 2)?)?;
-    exif.get_mut(link..link.checked_add(4)?)?.fill(0);
-    Some(())
+/// The decoder `image` picks for `path` by its content, headers read.
+fn decoder(path: &Path) -> Option<impl ImageDecoder> {
+    ImageReader::open(path).and_then(|r| r.with_guessed_format()).ok().and_then(|r| r.into_decoder().ok())
+}
+
+/// What the info panel shows that needs the disk: the file's modified time and its EXIF facts. On its own thread
+/// (`App::details`), behind the same guard as `metadata`.
+fn details(path: &Path) -> (Option<String>, exif::Facts) {
+    use std::os::windows::fs::MetadataExt;
+    let modified = std::fs::metadata(path).ok().and_then(|m| local_time(m.last_write_time()));
+    let raw = std::panic::catch_unwind(|| decoder(path)?.exif_metadata().ok().flatten()).ok().flatten();
+    (modified, raw.map(|e| exif::read(&e)).unwrap_or_default())
+}
+
+/// A file size as the bottom strip and the info panel show it.
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 20 => t!("{} MB", format!("{:.1}", b as f64 / (1 << 20) as f64)),
+        b => t!("{} KB", b.div_ceil(1024)),
+    }
+}
+
+/// A FILETIME as local time, the way the app writes dates ("5.01.2026 07:08", as `update` does).
+fn local_time(filetime: u64) -> Option<String> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    let utc = FILETIME { dwLowDateTime: filetime as u32, dwHighDateTime: (filetime >> 32) as u32 };
+    let (mut local, mut t) = (FILETIME::default(), SYSTEMTIME::default());
+    unsafe {
+        windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime(&utc, &mut local).ok()?;
+        windows::Win32::System::Time::FileTimeToSystemTime(&local, &mut t).ok()?;
+    }
+    Some(format!("{}.{:02}.{} {:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute))
 }
 
 /// An encoder that writes them; one that cannot only loses them, the save still goes ahead.
@@ -774,6 +789,12 @@ struct App {
     updated: bool,
     /// The "update ready" toast was shown.
     told: bool,
+    /// The info panel is open (I), and what it shows of the file it was read for: its modified time and EXIF facts,
+    /// filled in by their own thread (`menu::details_panel`).
+    details: bool,
+    facts: Option<(PathBuf, Arc<OnceLock<(Option<String>, exif::Facts)>>)>,
+    /// How setting the wallpaper went, from its thread.
+    wall: Option<mpsc::Receiver<String>>,
 }
 
 impl App {
@@ -839,6 +860,9 @@ impl App {
             query: String::new(),
             updated: false,
             told: false,
+            details: false,
+            facts: None,
+            wall: None,
         }
     }
 
@@ -1274,6 +1298,8 @@ impl App {
                 self.fit = true;
             } else if pressed(Key::E) && self.img.is_some() {
                 self.panel = !self.panel;
+            } else if pressed(Key::I) && self.img.is_some() && !self.panel {
+                self.details = !self.details;
             } else if pressed(Key::Delete) && !self.panel && (self.img.is_some() || self.on_video()) {
                 self.delete();
             }
@@ -1314,6 +1340,10 @@ impl App {
                 }
                 if has_img && icon_button(ui, DELETE, t("Geri Dönüşüm Kutusu'na taşı (Delete)")) {
                     self.delete();
+                }
+                let tip = t("Bilgi (I)");
+                if has_img && ui.add(Btn::icon(menu::INFO, tip).tint(self.details.then_some(p.accent))).on_hover_text(tip).clicked() {
+                    self.details = !self.details;
                 }
             }
             // While editing both always show; in the viewer only once the rotate button has made an edit.
@@ -1381,10 +1411,7 @@ impl App {
         ui.horizontal_centered(|ui| {
             if let (Some(img), Some(path)) = (&self.img, &self.path) {
                 let kind = path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
-                let size = match self.bytes {
-                    b if b >= 1 << 20 => t!("{} MB", format!("{:.1}", b as f64 / (1 << 20) as f64)),
-                    b => t!("{} KB", b.div_ceil(1024)),
-                };
+                let size = size_text(self.bytes);
                 let frames = self.anim.as_ref().filter(|a| a.frames.len() > 1).map_or(String::new(), |a| format!("   ·   {}", t!("{} kare", a.frames.len())));
                 let facts = format!("{kind}   ·   {} × {}   ·   {size}{frames}", img.width(), img.height());
                 ui.add(egui::Label::new(RichText::new(facts).color(p.text2).size(12.0)).truncate());
@@ -1630,6 +1657,8 @@ impl App {
 
         if !self.panel {
             self.arrows(ui, rect);
+            // While editing the right button pans instead.
+            self.file_menu(&resp);
         }
         // Last, so this frame was drawn with the image it measured.
         if wheel_step != 0 {
@@ -1789,6 +1818,9 @@ impl eframe::App for App {
         }
         self.poll(&ctx, frame);
         self.animate(&ctx, frame);
+        if let Some(said) = self.wall.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            (self.status, self.wall) = (said, None);
+        }
         if std::mem::take(&mut self.start_hidden) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             // Started with Windows: the start-up memory goes back too.
@@ -1921,8 +1953,18 @@ impl eframe::App for App {
                     .frame(Frame::new().fill(p.window).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 0 }))
                     .show(ui, |ui| self.tools(ui));
             }
+            // The info panel, in the viewer only: editing has its own.
+            let details = self.details && !panel && self.img.is_some();
+            if details {
+                egui::Panel::right("details")
+                    .exact_size(300.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(Frame::new().fill(p.window).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 0 }))
+                    .show(ui, |ui| self.details_panel(ui));
+            }
             let canvas = if self.settings.black_canvas { Color32::BLACK } else { p.content };
-            egui::CentralPanel::default().frame(around(if panel { 0 } else { 8 }, 0)).show(ui, |ui| {
+            egui::CentralPanel::default().frame(around(if panel || details { 0 } else { 8 }, 0)).show(ui, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(rect, theme::R, canvas);
                 self.canvas(ui, frame);
@@ -2039,13 +2081,10 @@ mod tests {
             let close = saved.pixels().zip(upright.pixels()).all(|(a, b)| a.0.iter().zip(b.0).all(|(x, y)| x.abs_diff(y) < 40));
             assert!(close, "{name}: same pixels");
         }
+        // The info panel reads the same block: no camera facts in it, but the file's time.
+        let (modified, facts) = details(&dir.join("b.jpg"));
+        assert!(modified.is_some_and(|m| m.contains(':')) && facts == exif::Facts::default());
         let _ = std::fs::remove_dir_all(dir);
-        // Big-endian too; anything unreadable is not kept at all.
-        let mut be = b"MM\0*\0\0\0\x08\0\0\0\0\0\x26".to_vec();
-        assert!(drop_thumbnail(&mut be).is_some() && be.ends_with(&[0; 4]));
-        for bad in [&b"II*\0\xF0\0\0\0"[..], b"II*\0\x08\0\0\0\x02\0", b"Exif\0\0II*\0\x08\0\0\0\0\0\0\0\0\0", b"", b"II*\0\xFF\xFF\xFF\xFF"] {
-            assert!(drop_thumbnail(&mut bad.to_vec()).is_none(), "{bad:?}");
-        }
     }
 
     #[test]

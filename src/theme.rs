@@ -419,6 +419,16 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> bool {
 
 /// A row of a popup menu: an optional check mark column, the label and a dimmed shortcut.
 pub fn menu_item(ui: &mut Ui, label: &str, checked: Option<bool>, shortcut: &str) -> Response {
+    menu_row(ui, label, checked, shortcut, None)
+}
+
+/// A menu row that destroys something (Sil): its label in the danger color.
+pub fn danger_item(ui: &mut Ui, label: &str, shortcut: &str) -> Response {
+    let danger = pal(ui).danger;
+    menu_row(ui, label, None, shortcut, Some(danger))
+}
+
+fn menu_row(ui: &mut Ui, label: &str, checked: Option<bool>, shortcut: &str, color: Option<Color32>) -> Response {
     let p = pal(ui);
     // As wide as the menu's set minimum or the text, not the whole screen a popup may grow to.
     let text = ui.painter().layout_no_wrap(format!("{label}{shortcut}"), FontId::proportional(14.0), p.text).size().x + 72.0;
@@ -427,7 +437,7 @@ pub fn menu_item(ui: &mut Ui, label: &str, checked: Option<bool>, shortcut: &str
     resp.widget_info(|| WidgetInfo::selected(role, ui.is_enabled(), checked == Some(true), label));
     let fill = hover_fill(ui, &resp, Color32::TRANSPARENT, p.hover, p.pressed);
     ui.painter().rect_filled(rect, R_SMALL, fill);
-    let fg = if resp.enabled() { p.text } else { p.text2 };
+    let fg = if resp.enabled() { color.unwrap_or(p.text) } else { p.text2 };
     let mut x = rect.left() + M;
     if let Some(on) = checked {
         if on {

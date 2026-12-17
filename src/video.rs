@@ -484,16 +484,6 @@ fn play_button(ui: &mut egui::Ui, center: Pos2, playing: bool) -> egui::Response
     resp.on_hover_text(tip)
 }
 
-/// Shows `path` selected in an Explorer window.
-fn show_in_folder(path: &Path) {
-    use std::os::windows::process::CommandExt;
-    // Explorer wants `/select,"<path>"` as is; Rust's own quoting would wrap the whole argument.
-    let mut arg = std::ffi::OsString::from("/select,\"");
-    arg.push(path.as_os_str());
-    arg.push("\"");
-    let _ = std::process::Command::new("explorer.exe").raw_arg(arg).spawn();
-}
-
 /// What a control of the overlay asked for, done once drawing is over.
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
@@ -793,7 +783,7 @@ impl App {
                 }
             }
             ui.separator();
-            if theme::menu_item(ui, t("Sil"), None, t("Delete")).clicked() {
+            if theme::danger_item(ui, t("Sil"), t("Delete")).clicked() {
                 act = Some(Act::Delete);
             }
         });
@@ -853,7 +843,7 @@ impl App {
             Some(Act::Rotate) => self.video.send(&["cycle-values", "video-rotate", "90", "180", "270", "0"]),
             Some(Act::Reveal) => {
                 if let Some(path) = &self.path {
-                    show_in_folder(path);
+                    menu::reveal(path);
                 }
             }
             Some(Act::Delete) => self.delete(),
@@ -1024,6 +1014,7 @@ impl App {
                 self.video.set_volume(self.video.state.volume + 5.0 * notches as f64);
             }
         }
+        self.file_menu(&resp);
     }
 
     /// Keys while a video is shown and nothing has keyboard focus. True when one was used.

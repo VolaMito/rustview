@@ -92,6 +92,34 @@ fn snap(size: [f32; 2], theme: egui::Theme) {
     h.hover_at(pos2(size[0] / 2.0, 20.0));
     show(h.state_mut(), photo(900, 1400), "portre.png");
     shot(&mut h, "03-dikey");
+    // The info panel with a camera's facts (made up: the path is no real file, so nothing would be read), then the
+    // right-click menu over the photo.
+    show(h.state_mut(), photo(1600, 1000), "IMG_2041.jpg");
+    let app = h.state_mut();
+    let facts = exif::Facts {
+        taken: Some("13.12.2026 15:45".to_owned()),
+        camera: Some("Canon EOS R6".to_owned()),
+        lens: Some("RF24-105mm F4 L IS USM".to_owned()),
+        exposure: Some("1/250 s".to_owned()),
+        aperture: Some("f/8".to_owned()),
+        iso: Some(100),
+        focal: Some("35 mm".to_owned()),
+        flash: Some(false),
+        gps: Some((41.008238, 28.978359)),
+    };
+    app.facts = Some((app.path.clone().unwrap(), Arc::new(OnceLock::from((Some("13.12.2026 18:02".to_owned()), facts)))));
+    app.details = true;
+    shot(&mut h, "02c-foto-bilgi");
+    let at = pos2(size[0] * 0.3, size[1] / 2.0);
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.step();
+    }
+    shot(&mut h, "02d-foto-menu");
+    h.key_press(Key::Escape);
+    h.state_mut().details = false;
+    h.hover_at(pos2(size[0] / 2.0, 20.0));
 
     show(h.state_mut(), photo(1600, 1000), "deniz kenarında gün batımı.jpg");
     h.state_mut().panel = true;
@@ -263,7 +291,7 @@ fn icons() {
     const USED: &str = "E70F E7AD E74D E72B E7A7 E7A6 E74E E7A8 E706 E790 E7B3 E710 E738 E76B E76C E8E5 E8D2 E91B E9A6 E740 E73F E713 \
                         E73E E70D E7E8 E8B7 E945 E714 E71B E721 E770 E8A7 E71E E737 E7F4 E768 E769 E767 E74F ED1E E8D6 E80F E711 EA3A \
                         E80A E783 E946 E892 E893 ED3C ED3D E8EE E8ED E8B1 E993 E994 E995 E7F0 E712 EC4A E916 E7AC E90F E8FB E722 \
-                        E838 E8DA E7C3 E9D9 E895 E774";
+                        E838 E8DA E7C3 E9D9 E895 E774 E707";
     let mut h = Harness::builder().with_size([900.0, 520.0]).with_context_setup(|ctx| theme::setup(ctx)).wgpu().build_ui(|ui| {
         Frame::new().fill(theme::of(true).window).inner_margin(Margin::same(12)).show(ui, |ui| {
             ui.set_min_size(vec2(876.0, 496.0));

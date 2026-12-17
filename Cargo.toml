@@ -25,6 +25,10 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_SystemInformation",
+    # The info panel's file time; "Klasörde göster" (src/menu.rs): COM and the shell's item lists.
+    "Win32_System_Time",
+    "Win32_System_Com",
+    "Win32_UI_Shell_Common",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",

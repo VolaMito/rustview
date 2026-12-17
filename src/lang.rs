@@ -129,7 +129,8 @@ pub fn percent() -> (&'static str, &'static str) {
 }
 
 /// Status messages that report a failure (the toast shows them in the danger color).
-const FAILED: [&str; 10] = [
+const FAILED: [&str; 11] = [
+    "Duvar kâğıdı ayarlanamadı: {}",
     "\"{}\" açılamadı: {}",
     "Açılamadı: {}",
     "Kaydedilemedi: {}",
@@ -359,7 +360,34 @@ const ROWS: &[[&str; 5]] = &[
     ["En boy oranını koru", "Keep aspect ratio", "Seitenverhältnis beibehalten", "Mantener la relación de aspecto", "Conserver les proportions"],
     ["Oranı koru", "Keep ratio", "Proportional", "Proporción", "Proportions"],
     ["Boyutlandır", "Resize", "Größe ändern", "Cambiar tamaño", "Redimensionner"],
-    ["bu boyut çok büyük", "this size is too large", "diese Größe ist zu groß", "este tamaño es demasiado grande", "cette taille est trop grande"],
+    // menu.rs: the info panel and the right-click menu
+    ["Bilgi (I)", "Info (I)", "Info (I)", "Información (I)", "Informations (I)"],
+    ["Bilgi", "Info", "Info", "Información", "Informations"],
+    ["Dosya", "File", "Datei", "Archivo", "Fichier"],
+    ["Ad", "Name", "Name", "Nombre", "Nom"],
+    ["Klasör", "Folder", "Ordner", "Carpeta", "Dossier"],
+    ["Dosya boyutu", "File size", "Dateigröße", "Tamaño del archivo", "Taille du fichier"],
+    ["Ölçüler", "Dimensions", "Abmessungen", "Dimensiones", "Dimensions"],
+    ["Değiştirilme tarihi", "Date modified", "Änderungsdatum", "Fecha de modificación", "Date de modification"],
+    ["Bu dosyada kamera bilgisi yok.", "This file has no camera information.", "Diese Datei enthält keine Kamerainformationen.", "Este archivo no tiene información de la cámara.", "Ce fichier ne contient aucune information d’appareil photo."],
+    ["Patladı", "Fired", "Ausgelöst", "Disparado", "Déclenché"],
+    ["Patlamadı", "Did not fire", "Nicht ausgelöst", "No disparado", "Non déclenché"],
+    ["Çekim tarihi", "Date taken", "Aufnahmedatum", "Fecha de captura", "Date de prise de vue"],
+    ["Kamera", "Camera", "Kamera", "Cámara", "Appareil photo"],
+    ["Objektif", "Lens", "Objektiv", "Objetivo", "Objectif"],
+    ["Pozlama süresi", "Exposure time", "Belichtungszeit", "Tiempo de exposición", "Temps d’exposition"],
+    ["Diyafram", "Aperture", "Blende", "Apertura", "Ouverture"],
+    ["Odak uzaklığı", "Focal length", "Brennweite", "Distancia focal", "Focale"],
+    ["Flaş", "Flash", "Blitz", "Flash", "Flash"],
+    ["Çekildiği yer", "Location", "Aufnahmeort", "Ubicación", "Lieu de prise de vue"],
+    ["Enlem, boylam", "Latitude, longitude", "Breite, Länge", "Latitud, longitud", "Latitude, longitude"],
+    ["Kopyala", "Copy", "Kopieren", "Copiar", "Copier"],
+    ["Yolu kopyala", "Copy path", "Pfad kopieren", "Copiar ruta", "Copier le chemin d’accès"],
+    ["Klasörde göster", "Show in folder", "Im Ordner anzeigen", "Mostrar en la carpeta", "Afficher dans le dossier"],
+    ["Duvar kâğıdı yap", "Set as desktop background", "Als Desktophintergrund festlegen", "Establecer como fondo de escritorio", "Définir comme arrière-plan du Bureau"],
+    ["Duvar kâğıdı ayarlandı", "Desktop background set", "Desktophintergrund festgelegt", "Fondo de escritorio establecido", "Arrière-plan du Bureau défini"],
+    ["Duvar kâğıdı ayarlanamadı: {}", "Couldn't set the desktop background: {}", "Desktophintergrund konnte nicht festgelegt werden: {}", "No se pudo establecer el fondo de escritorio: {}", "Impossible de définir l’arrière-plan du Bureau\u{a0}: {}"],
+    ["bu boyut çok büyük","this size is too large", "diese Größe ist zu groß", "este tamaño es demasiado grande", "cette taille est trop grande"],
     // video.rs
     ["dosya bulunamadı, bozuk ya da okunamıyor", "the file is missing, damaged or unreadable", "die Datei fehlt, ist beschädigt oder nicht lesbar", "el archivo no existe, está dañado o no se puede leer", "le fichier est introuvable, endommagé ou illisible"],
     ["dosyada oynatılacak görüntü ya da ses yok", "the file has no picture or sound to play", "die Datei enthält kein abspielbares Bild oder Audio", "el archivo no tiene imagen ni sonido que reproducir", "le fichier ne contient ni image ni son à lire"],
