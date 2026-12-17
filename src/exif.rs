@@ -102,7 +102,7 @@ impl<'a> Tiff<'a> {
 /// IFD1's thumbnail is zeroed and unlinked, the MakerNote (where cameras keep previews of their own) zeroed.
 /// None when the block is not readable that far (then it is not kept at all).
 pub fn drop_thumbnail(exif: &mut [u8]) -> Option<()> {
-    let (link, wipe) = {
+    let (ifd0, link, wipe) = {
         let t = Tiff::new(exif)?;
         let ifd0 = t.ifd0()?;
         let link = t.link(ifd0)?;
@@ -117,14 +117,20 @@ pub fn drop_thumbnail(exif: &mut [u8]) -> Option<()> {
         }
         let sub = t.entries(ifd0).iter().find(|e| e.tag == 0x8769).and_then(|e| t.int(e));
         wipe.extend(sub.map(|at| t.entries(at)).unwrap_or_default().iter().filter(|e| e.tag == 0x927C).map(|e| e.at..e.at + e.len));
-        (link, wipe)
+        (ifd0, link, wipe)
     };
-    // A crafted offset into the header or IFD0 would wipe the block's own structure.
-    for range in wipe.into_iter().filter(|r| r.start >= link + 4) {
-        exif[range].fill(0);
-    }
+    wipe_outside(exif, wipe, ifd0..link + 4);
     exif.get_mut(link..link.checked_add(4)?)?.fill(0);
     Some(())
+}
+
+/// Zeroes the ranges, all within `exif`, except any that overlaps the header or IFD0 (`ifd0`, its link included): a
+/// crafted offset there would wipe the block's own structure. IFD0 may sit anywhere, the end of the block too.
+fn wipe_outside(exif: &mut [u8], ranges: Vec<std::ops::Range<usize>>, ifd0: std::ops::Range<usize>) {
+    let overlaps = |r: &std::ops::Range<usize>, k: &std::ops::Range<usize>| r.start < k.end && k.start < r.end;
+    for range in ranges.into_iter().filter(|r| !overlaps(r, &(0..8)) && !overlaps(r, &ifd0)) {
+        exif[range].fill(0);
+    }
 }
 
 /// What the info panel shows from EXIF, already worded where the wording is not the UI language's.
@@ -368,6 +374,19 @@ mod tests {
         header[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
         drop_thumbnail(&mut header).unwrap();
         assert!(header.starts_with(b"II*\0\x08\0\0\0") && read(&header).camera.as_deref() == Some("Canon"));
+    }
+
+    #[test]
+    fn ifd0_at_the_end_still_loses_the_thumbnail() {
+        // Header, the thumbnail's bytes, IFD1 pointing at them, then IFD0 (Make "Abc") linking to IFD1: legal TIFF.
+        let mut b = b"II*\0\x2c\0\0\0\xFF\xD8THMB".to_vec();
+        b.extend([2, 0, 0x01, 0x02, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0x02, 0x02, 4, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(b.len(), 0x2c);
+        b.extend([1, 0, 0x0F, 0x01, 2, 0, 4, 0, 0, 0, b'A', b'b', b'c', 0, 14, 0, 0, 0]);
+        drop_thumbnail(&mut b).unwrap();
+        assert_eq!(&b[8..14], &[0; 6], "thumbnail bytes zeroed");
+        assert!(b.ends_with(&[0; 4]), "unlinked");
+        assert_eq!(read(&b).camera.as_deref(), Some("Abc"), "IFD0 itself untouched");
     }
 
     #[test]

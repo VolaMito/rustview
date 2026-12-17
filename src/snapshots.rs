@@ -107,7 +107,7 @@ fn snap(size: [f32; 2], theme: egui::Theme) {
         flash: Some(false),
         gps: Some((41.008238, 28.978359)),
     };
-    app.facts = Some((app.path.clone().unwrap(), Arc::new(OnceLock::from((Some("13.12.2026 18:02".to_owned()), facts)))));
+    app.facts = Some((app.path.clone().unwrap(), Arc::new(OnceLock::from((Some("13.12.2026 18:02".to_owned()), Some(facts))))));
     app.details = true;
     shot(&mut h, "02c-foto-bilgi");
     let at = pos2(size[0] * 0.3, size[1] / 2.0);

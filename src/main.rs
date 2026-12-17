@@ -267,7 +267,7 @@ fn monitor_scale(x: i32, y: i32) -> Option<f32> {
 fn decode(path: &Path) -> Result<RgbaImage, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     // A HEIF container (HEIC, AVIF) by its content, whatever its name: Windows' decoders (`wic`) take it.
-    if bytes.get(4..8) == Some(b"ftyp") {
+    if wic::heif(&bytes) {
         return wic::decode(path);
     }
     if let Some(img) = jpeg(&bytes) {
@@ -307,28 +307,32 @@ fn decoder(path: &Path) -> Option<impl ImageDecoder> {
     ImageReader::open(path).and_then(|r| r.with_guessed_format()).ok().and_then(|r| r.into_decoder().ok())
 }
 
-/// What the info panel shows that needs the disk: the file's modified time and its EXIF facts. On its own thread
-/// (`App::details`), behind the same guard as `metadata`.
-fn details(path: &Path) -> (Option<String>, exif::Facts) {
+/// What the info panel shows that needs the disk: the file's modified time and its EXIF facts, None for a file whose
+/// EXIF we cannot read (HEIF, which Windows decodes for us). On its own thread (`App::details`), behind the same guard
+/// as `metadata`.
+fn details(path: &Path) -> (Option<String>, Option<exif::Facts>) {
     use std::os::windows::fs::MetadataExt;
     use std::io::Read;
     let modified = std::fs::metadata(path).ok().and_then(|m| local_time(m.last_write_time()));
     // A JPEG's EXIF is at its start: only that much is read, not all of a large photo again (over a network share).
-    // Other types may keep it after the pixels (WebP), so they are read whole.
+    // Other types may keep it after the pixels (WebP), so they are read whole; their start only tells HEIF apart.
     let jpeg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "jfif"].iter().any(|j| e.eq_ignore_ascii_case(j)));
+    let cut = if jpeg { 256 << 10 } else { 64 };
+    let mut head = Vec::new();
+    let _ = std::fs::File::open(path).and_then(|f| f.take(cut).read_to_end(&mut head));
+    if wic::heif(&head) {
+        return (modified, None);
+    }
+    let whole = head.len() < cut as usize;
     let raw = std::panic::catch_unwind(|| {
-        if jpeg {
-            let mut head = Vec::new();
-            std::fs::File::open(path).ok()?.take(256 << 10).read_to_end(&mut head).ok()?;
-            let decoder = ImageReader::new(std::io::Cursor::new(head)).with_guessed_format().ok()?.into_decoder();
-            decoder.ok()?.exif_metadata().ok().flatten()
-        } else {
-            decoder(path)?.exif_metadata().ok().flatten()
-        }
+        let from_head = || ImageReader::new(std::io::Cursor::new(head)).with_guessed_format().ok()?.into_decoder().ok()?.exif_metadata().ok().flatten();
+        let from_head = if jpeg { from_head() } else { None };
+        // Not in the first 256 KiB (a large APP segment before it): the whole file, unless that was the whole file.
+        from_head.or_else(|| if jpeg && whole { None } else { decoder(path)?.exif_metadata().ok().flatten() })
     })
     .ok()
     .flatten();
-    (modified, raw.map(|e| exif::read(&e)).unwrap_or_default())
+    (modified, Some(raw.map(|e| exif::read(&e)).unwrap_or_default()))
 }
 
 /// A file size as the bottom strip and the info panel show it.
@@ -837,7 +841,7 @@ struct App {
     /// The info panel is open (I), and what it shows of the file it was read for: its modified time and EXIF facts,
     /// filled in by their own thread (`menu::details_panel`).
     details: bool,
-    facts: Option<(PathBuf, Arc<OnceLock<(Option<String>, exif::Facts)>>)>,
+    facts: Option<(PathBuf, Arc<OnceLock<(Option<String>, Option<exif::Facts>)>>)>,
     /// How setting the wallpaper went, from its thread.
     wall: Option<mpsc::Receiver<String>>,
     /// While the right-click menu is open: the file shown when it opened.
@@ -957,7 +961,7 @@ impl App {
         (self.path, self.img, self.tex) = (None, None, None);
         self.undo.clear();
         self.redo.clear();
-        (self.thumb, self.preview, self.sel, self.swatches) = (None, None, None, None);
+        (self.thumb, self.preview, self.sel, self.swatches, self.facts) = (None, None, None, None, None);
         (self.fit, self.look, self.page) = (true, Look::default(), false);
         self.settled = true;
         if let Some(ctx) = self.loader.ctx.get() {
@@ -2150,7 +2154,7 @@ mod tests {
         }
         // The info panel reads the same block: no camera facts in it, but the file's time.
         let (modified, facts) = details(&dir.join("b.jpg"));
-        assert!(modified.is_some_and(|m| m.contains(':')) && facts == exif::Facts::default());
+        assert!(modified.is_some_and(|m| m.contains(':')) && facts == Some(exif::Facts::default()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2166,6 +2170,9 @@ mod tests {
         assert_eq!(img.dimensions(), (10, 20), "turned by its EXIF");
         std::fs::write(dir.join("b.jpg"), b"not an image at all").unwrap();
         assert_eq!(load(&dir.join("b.jpg"), false).err().as_deref(), Some(t("bu dosya türü desteklenmiyor")));
+        // An MP4 has an `ftyp` box too, but no HEIF brand: not sent to Windows' HEIF decoder ("install …").
+        std::fs::write(dir.join("c.jpg"), b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2\0\0\0\x08free").unwrap();
+        assert_eq!(load(&dir.join("c.jpg"), false).err().as_deref(), Some(t("bu dosya türü desteklenmiyor")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2184,7 +2191,16 @@ mod tests {
         bytes.splice(2..2, exif.iter().copied());
         assert!(bytes.len() > 512 << 10, "past what is read");
         std::fs::write(dir.join("a.jpg"), &bytes).unwrap();
-        assert_eq!(details(&dir.join("a.jpg")).1.camera.as_deref(), Some("Abc"));
+        let camera = |name: &str| details(&dir.join(name)).1.and_then(|f| f.camera);
+        assert_eq!(camera("a.jpg").as_deref(), Some("Abc"));
+        // After 320 KiB of other APP segments, past the cut: read from the whole file.
+        let filler: Vec<u8> = (0..5).flat_map(|_| [&[0xFF, 0xEF, 0xFF, 0xFF][..], &[0; 0xFFFD]].concat()).collect();
+        bytes.splice(2..2, filler);
+        std::fs::write(dir.join("b.jpg"), &bytes).unwrap();
+        assert_eq!(camera("b.jpg").as_deref(), Some("Abc"));
+        // A HEIC, whatever its name: its EXIF is not read, which the panel says instead of "none".
+        std::fs::write(dir.join("c.png"), b"\0\0\0\x18ftypheic\0\0\0\0mif1heic....").unwrap();
+        assert_eq!(details(&dir.join("c.png")).1, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

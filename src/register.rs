@@ -112,11 +112,27 @@ pub fn register() -> Result<()> {
     if off() {
         return Ok(());
     }
-    for (key, name, data) in values(&exe()?) {
-        set(&key, &name, &data)?;
+    let result = write_all(&values(&exe()?), set);
+    if let Err(e) = &result {
+        super::log(&format!("register: {e}"));
     }
+    // What was written still counts: Explorer hears of it.
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
-    Ok(())
+    result
+}
+
+/// Writes every value, past any that fails (one value another program locked must not cost all the rest); the
+/// first failure, with its key, is the result.
+fn write_all(values: &[(String, String, String)], mut set: impl FnMut(&str, &str, &str) -> Result<()>) -> Result<()> {
+    let mut first = Ok(());
+    for (key, name, data) in values {
+        if let Err(e) = set(key, name, data)
+            && first.is_ok()
+        {
+            first = Err(windows::core::Error::new(e.code(), format!(r"{key}\{name}: {}", e.message())));
+        }
+    }
+    first
 }
 
 /// Removes what `register` wrote, and what the app wrote under its old name. The `.ext\OpenWithProgids` keys stay:
@@ -152,7 +168,7 @@ pub fn registered() -> Option<bool> {
         return None;
     }
     get(REGISTERED, NAMES.value)?;
-    Some(get(&format!(r"Software\Classes\{}\shell\open\command", NAMES.image), "")? == command(&exe().ok()?, false))
+    Some(get(&format!(r"Software\Classes\{}\shell\open\command", NAMES.image), "")?.eq_ignore_ascii_case(&command(&exe().ok()?, false)))
 }
 
 /// Whether Windows opens `.ext` (without the dot) with this app now, the user's own choice included.
@@ -169,7 +185,7 @@ pub fn is_default(ext: &str) -> bool {
 
 /// Starts with Windows: the Run value holds this exe's `--background` command.
 pub fn autostart() -> bool {
-    !off() && exe().is_ok_and(|exe| get(RUN, NAMES.value).is_some_and(|v| v == run_command(&exe)))
+    !off() && exe().is_ok_and(|exe| get(RUN, NAMES.value).is_some_and(|v| v.eq_ignore_ascii_case(&run_command(&exe))))
 }
 
 pub fn set_autostart(on: bool) -> Result<()> {
@@ -208,7 +224,8 @@ pub fn heal() {
 /// Registered to this `exe` (the stored open command), but some value `register` writes is missing or different, as
 /// after an update that opens new types: written again. Not registered stays so.
 fn outdated(open: Option<&str>, exe: &str, read: impl Fn(&str, &str) -> Option<String>) -> bool {
-    open == Some(command(exe, false).as_str()) && values(exe).iter().any(|(key, name, data)| read(key, name).as_ref() != Some(data))
+    open.is_some_and(|o| o.eq_ignore_ascii_case(&command(exe, false)))
+        && values(exe).iter().any(|(key, name, data)| read(key, name).is_none_or(|v| !v.eq_ignore_ascii_case(data)))
 }
 
 /// Whether the stored open command (None: not registered) and Run value (None: no autostart) point elsewhere than
@@ -217,7 +234,9 @@ fn outdated(open: Option<&str>, exe: &str, read: impl Fn(&str, &str) -> Option<S
 fn stale(open: Option<&str>, run: Option<&str>, exe: &str, installed: bool, exists: impl Fn(&std::path::Path) -> bool) -> (bool, bool) {
     // `"C:\…\rustview.exe" …`; anything else is not what we write, so it is rewritten.
     let gone = |cmd: &str| installed || cmd.strip_prefix('"').and_then(|c| c.split('"').next()).is_none_or(|p| !exists(std::path::Path::new(p)));
-    (open.is_some_and(|o| o != command(exe, false) && gone(o)), run.is_some_and(|r| r != run_command(exe) && gone(r)))
+    // Paths in any letter case are the same file on Windows: `c:\users\…` and `C:\Users\…` must not rewrite each other.
+    let other = |cmd: &str, ours: String| !cmd.eq_ignore_ascii_case(&ours);
+    (open.is_some_and(|o| other(o, command(exe, false)) && gone(o)), run.is_some_and(|r| other(r, run_command(exe)) && gone(r)))
 }
 
 /// Windows' own default-apps page for rustview, where the user makes it the default.
@@ -293,6 +312,31 @@ mod tests {
         assert!(outdated(Some(&open), exe, has(".heic")), "the update's new type is missing");
         assert!(!outdated(None, exe, has(".heic")), "turned off stays off");
         assert!(!outdated(Some(&command(r"D:\other\rustview.exe", false)), exe, has(".heic")), "another copy's: `stale` decides");
+    }
+
+    #[test]
+    fn a_failed_value_does_not_stop_the_rest() {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        let all = values(r"C:\a\rustview.exe");
+        let mut written = 0;
+        let r = write_all(&all, |key, name, _| {
+            written += 1;
+            if key.contains("FileAssociations") || name == "FriendlyAppName" { Err(E_ACCESSDENIED.into()) } else { Ok(()) }
+        });
+        assert_eq!(written, all.len(), "every value tried");
+        let e = r.unwrap_err();
+        assert!(e.code() == E_ACCESSDENIED && e.message().contains("FriendlyAppName"), "the first failure: {}", e.message());
+        assert!(write_all(&all, |_, _, _| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn letter_case_of_the_path_is_the_same_file() {
+        let (exe, lower) = (r"C:\Users\a\AppData\Local\Programs\rustview\rustview.exe", r"c:\users\a\appdata\local\programs\rustview\rustview.exe");
+        let (open, run) = (command(lower, false), run_command(lower));
+        assert_eq!(stale(Some(&open), Some(&run), exe, true, |_| true), (false, false));
+        let stored: Vec<_> = values(lower);
+        let read = |k: &str, n: &str| stored.iter().find(|(sk, sn, _)| sk == k && sn == n).map(|(_, _, d)| d.clone());
+        assert!(!outdated(Some(&open), exe, read), "not rewritten on every start");
     }
 
     #[test]

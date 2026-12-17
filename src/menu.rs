@@ -98,6 +98,10 @@ impl App {
                 }
             });
             let Some((_, f)) = read else { return };
+            let Some(f) = f else {
+                hint(ui, t("Bu dosya türünün kamera bilgisi okunamıyor."));
+                return;
+            };
             if *f == exif::Facts::default() {
                 hint(ui, t("Bu dosyada kamera bilgisi yok."));
                 return;
@@ -207,6 +211,8 @@ impl App {
                 let file = std::fs::File::create(&tmp).map(std::io::BufWriter::new).map_err(|e| e.to_string());
                 let encoder = file.map(|f| image::codecs::jpeg::JpegEncoder::new_with_quality(f, 95));
                 let written = encoder.and_then(|e| ConvertBuffer::<image::RgbImage>::convert(&img).write_with_encoder(e).map_err(|e| e.to_string()));
+                // Not held while waiting for an earlier click's thread: a full copy of the photo.
+                drop(img);
                 let _guard = WALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 if written.is_err() || !latest(turn) {
                     let _ = std::fs::remove_file(&tmp);

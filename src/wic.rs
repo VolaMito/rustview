@@ -5,7 +5,7 @@ use image::RgbaImage;
 use std::path::Path;
 use windows::Win32::Foundation::{E_OUTOFMEMORY, GENERIC_READ, WINCODEC_ERR_BADIMAGE, WINCODEC_ERR_IMAGESIZEOUTOFRANGE};
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::core::{HRESULT, HSTRING};
 
 /// What opens through here (`hif`: Canon's HEIF); `EXTS` in main.rs lists them too.
@@ -22,20 +22,31 @@ pub fn decode(path: &Path) -> Result<RgbaImage, String> {
         let mut head = Vec::new();
         let _ = std::fs::File::open(path).and_then(|f| f.take(64).read_to_end(&mut head));
         let named_avif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("avif"));
-        message(e.code(), &head, named_avif)
+        message(e.code(), &head, named_avif, heif_decoder())
     })
+}
+
+/// WIC's factory, COM started on this thread first.
+fn factory() -> windows::core::Result<IWICImagingFactory> {
+    unsafe {
+        // Once per thread. Multithreaded: the decoding thread has no message loop, which an apartment-threaded one
+        // needs for calls marshalled to it. On the UI thread (a save, "Resim ekle") winit has already made it
+        // apartment-threaded; this then fails with RPC_E_CHANGED_MODE and COM goes on in that mode, as it should.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+    }
 }
 
 /// WIC's factory and the file's first frame.
 fn open(path: &Path) -> windows::core::Result<(IWICImagingFactory, IWICBitmapFrameDecode)> {
-    unsafe {
-        // Once per thread; one started already, in either mode, serves as well. Apartment-threaded: this may be the
-        // UI thread ("Resim ekle", a save), whose dialogs need that mode.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let frame = factory.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
-        Ok((factory, frame))
-    }
+    let factory = factory()?;
+    let frame = unsafe { factory.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)? };
+    Ok((factory, frame))
+}
+
+/// Whether Windows has a HEIF decoder ("HEIF Image Extensions"); the video codec inside is another extension.
+fn heif_decoder() -> bool {
+    factory().is_ok_and(|f| unsafe { f.CreateDecoder(&GUID_ContainerFormatHeif, std::ptr::null()) }.is_ok())
 }
 
 /// The file's ICC profile, for a save to keep (read then, not when the photo opens); RGB ones only, as `metadata`.
@@ -76,22 +87,33 @@ fn pixels(path: &Path) -> windows::core::Result<RgbaImage> {
 
 /// What the user reads for a failed decode: `code` from WIC, `head` the file's first bytes, where a HEIF file (AVIF
 /// too) has its `ftyp` box. Any other failure of a HEIF file is taken for a missing codec: which code Windows gives
-/// depends on which of the extensions is missing.
-fn message(code: HRESULT, head: &[u8], named_avif: bool) -> String {
+/// depends on which of the extensions is missing. With the HEIF decoder `installed` only the video codec can be
+/// missing, or the file is broken: WIC's codes do not tell the two apart.
+fn message(code: HRESULT, head: &[u8], named_avif: bool, installed: bool) -> String {
+    let avif = named_avif || brands(head).any(|b| b == b"avif" || b == b"avis");
     match code {
         WINCODEC_ERR_IMAGESIZEOUTOFRANGE | E_OUTOFMEMORY => t("fotoğraf açılamayacak kadar büyük").to_owned(),
         // Windows' file errors (not found, no access) in Windows' language, as for the other types.
         c if c.0 as u32 >> 16 == 0x8007 => windows::core::Error::from_hresult(c).message(),
         _ if head.get(4..8) != Some(b"ftyp") => t("dosya bozuk ya da eksik").to_owned(),
-        _ if named_avif || av1(head) => t("Windows'a Microsoft Store'dan \"AV1 Video Extension\" kurulmalı").to_owned(),
+        _ if installed && avif => t("dosya bozuk olabilir ya da Windows'ta \"AV1 Video Extension\" eksik").to_owned(),
+        _ if installed => t("dosya bozuk olabilir ya da Windows'ta \"HEVC Video Extensions\" eksik").to_owned(),
+        _ if avif => t("Windows'a Microsoft Store'dan \"AV1 Video Extension\" kurulmalı").to_owned(),
         _ => t("Windows'a Microsoft Store'dan \"HEIF Image Extensions\" ve \"HEVC Video Extensions\" kurulmalı").to_owned(),
     }
 }
 
-/// AVIF by the brands of the `ftyp` box at the start of `head`: the major one or a compatible one.
-fn av1(head: &[u8]) -> bool {
+/// The brands of the `ftyp` box at the start of `head`: the major one, the minor version, the compatible ones.
+fn brands(head: &[u8]) -> impl Iterator<Item = &[u8]> {
     let size = head.get(..4).map_or(0, |s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize);
-    head.get(8..size.min(head.len())).unwrap_or_default().chunks_exact(4).any(|b| b == b"avif" || b == b"avis")
+    head.get(8..size.min(head.len())).unwrap_or_default().chunks_exact(4)
+}
+
+/// A HEIF image (HEIC, AVIF and kin) by its `ftyp` brands. MP4, MOV, 3GP and M4A have an `ftyp` box too, with
+/// other brands: those are no photo.
+pub fn heif(head: &[u8]) -> bool {
+    const HEIF: [&[u8]; 12] = [b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1", b"avif", b"avis"];
+    head.get(4..8) == Some(b"ftyp") && brands(head).any(|b| HEIF.contains(&b))
 }
 
 #[cfg(test)]
@@ -160,18 +182,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         use windows::Win32::Foundation::{E_ACCESSDENIED, WINCODEC_ERR_COMPONENTNOTFOUND};
         let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
-        let (heif_msg, av1_msg) = (message(WINCODEC_ERR_COMPONENTNOTFOUND, heic, false), message(WINCODEC_ERR_COMPONENTNOTFOUND, b"\0\0\0\x0cftypavif", false));
+        let missing = |code, head: &[u8], named_avif| message(code, head, named_avif, false);
+        let (heif_msg, av1_msg) = (missing(WINCODEC_ERR_COMPONENTNOTFOUND, heic, false), missing(WINCODEC_ERR_COMPONENTNOTFOUND, b"\0\0\0\x0cftypavif", false));
         assert!(heif_msg.contains("HEIF Image Extensions") && heif_msg.contains("HEVC Video Extensions") && av1_msg.contains("AV1 Video Extension"));
         // Whatever Windows says when only the video codec is missing (MF_E_TOPO_CODEC_NOT_FOUND, E_FAIL, …).
         for code in [HRESULT(0xC00D5212_u32 as i32), E_FAIL, WINCODEC_ERR_BADIMAGE] {
-            assert_eq!(message(code, heic, false), heif_msg, "{code:?}");
+            assert_eq!(missing(code, heic, false), heif_msg, "{code:?}");
         }
-        assert_eq!(message(E_FAIL, b"\0\0\0\x18ftypmif1\0\0\0\0mif1avif", false), av1_msg, "AVIF among the compatible brands");
-        assert_eq!(message(E_FAIL, b"\0\0\0\x10ftypmif1\0\0\0\0avif", false), heif_msg, "past the box: not a brand");
-        assert_eq!(message(E_FAIL, heic, true), av1_msg, "named .avif");
-        assert_eq!(message(WINCODEC_ERR_COMPONENTNOTFOUND, b"not a heif!!", false), t("dosya bozuk ya da eksik"), "named .heic, but no HEIF");
-        assert_eq!(message(WINCODEC_ERR_IMAGESIZEOUTOFRANGE, heic, false), t("fotoğraf açılamayacak kadar büyük"));
-        assert!(message(E_ACCESSDENIED, heic, false) != heif_msg, "a file error is told as such");
+        assert_eq!(missing(E_FAIL, b"\0\0\0\x18ftypmif1\0\0\0\0mif1avif", false), av1_msg, "AVIF among the compatible brands");
+        assert_eq!(missing(E_FAIL, b"\0\0\0\x10ftypmif1\0\0\0\0avif", false), heif_msg, "past the box: not a brand");
+        assert_eq!(missing(E_FAIL, heic, true), av1_msg, "named .avif");
+        assert_eq!(missing(WINCODEC_ERR_COMPONENTNOTFOUND, b"not a heif!!", false), t("dosya bozuk ya da eksik"), "named .heic, but no HEIF");
+        assert_eq!(missing(WINCODEC_ERR_IMAGESIZEOUTOFRANGE, heic, false), t("fotoğraf açılamayacak kadar büyük"));
+        assert!(missing(E_ACCESSDENIED, heic, false) != heif_msg, "a file error is told as such");
+        // The HEIF decoder there: the file may be broken, or only the video codec is missing.
+        let (broken_heic, broken_avif) = (message(E_FAIL, heic, false, true), message(WINCODEC_ERR_BADIMAGE, b"\0\0\0\x0cftypavif", false, true));
+        assert_eq!(broken_heic, t("dosya bozuk olabilir ya da Windows'ta \"HEVC Video Extensions\" eksik"));
+        assert_eq!(broken_avif, t("dosya bozuk olabilir ya da Windows'ta \"AV1 Video Extension\" eksik"));
+        assert!(!broken_heic.contains("Microsoft Store") && broken_heic != heif_msg);
+    }
+
+    #[test]
+    fn only_heif_brands_are_heif() {
+        assert!(heif(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic") && heif(b"\0\0\0\x14ftypmif1\0\0\0\0avif") && heif(b"\0\0\0\x0cftypavis"));
+        // MP4, MOV, 3GP, M4A: an `ftyp` box, no photo.
+        for video in [&b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2"[..], b"\0\0\0\x14ftypqt  \0\0\0\0qt  ", b"\0\0\0\x10ftyp3gp4\0\0\0\0", b"\0\0\0\x14ftypM4A \0\0\0\0M4A "] {
+            assert!(!heif(video), "{video:?}");
+        }
+        assert!(!heif(b"\0\0\0\x10ftypisom\0\0\0\0heic"), "past the box: not a brand");
+        assert!(!heif(b"\xFF\xD8\xFF\xE0heic") && !heif(b""));
     }
 
     /// A HEIC made by Windows' own HEIF encoder; Err where the HEIF or HEVC extension is not installed.
@@ -179,8 +218,7 @@ mod tests {
         // 64×32, red on the left, blue on the right, in BGRA.
         let px: Vec<u8> = (0..64 * 32).flat_map(|i| if i % 64 < 32 { [0, 0, 255, 255] } else { [255, 0, 0, 255] }).collect();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let f = factory()?;
             let bitmap = f.CreateBitmapFromMemory(64, 32, &GUID_WICPixelFormat32bppBGRA, 64 * 4, &px)?;
             let stream = f.CreateStream()?;
             stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
