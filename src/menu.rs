@@ -16,6 +16,8 @@ enum Pick {
     Right,
     Wallpaper,
     Info,
+    Shot,
+    Cut,
     Delete,
 }
 
@@ -147,7 +149,9 @@ impl App {
                 (Pick::Wallpaper, t("Duvar kâğıdı yap"), ""),
                 (Pick::Info, t("Bilgi"), "I"),
             ];
-            let items: Vec<_> = if video { both.to_vec() } else { [&photo[..], &both, &more].concat() };
+            let cut = if self.video.cutting.is_some() { t("Kesiti iptal et") } else { t("Kesiti kaydet") };
+            let clip = [(Pick::Shot, t("Kareyi kaydet"), "S"), (Pick::Cut, cut, "")];
+            let items: Vec<_> = if video { [&clip[..], &both].concat() } else { [&photo[..], &both, &more].concat() };
             for (p, label, key) in items {
                 if theme::menu_item(ui, label, None, key).clicked() {
                     pick = Some(p);
@@ -177,6 +181,8 @@ impl App {
             Some(Pick::Right) => self.reshape(|img| imageops::rotate90(img)),
             Some(Pick::Wallpaper) => self.wallpaper(&resp.ctx),
             Some(Pick::Info) => self.details = !self.details,
+            Some(Pick::Shot) => self.save_frame(),
+            Some(Pick::Cut) => self.save_cut(&resp.ctx),
             Some(Pick::Delete) => self.delete(),
             None => {}
         }

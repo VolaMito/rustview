@@ -1816,11 +1816,14 @@ impl eframe::App for App {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        // Here, not in `ui`: a cut saving on its own thread goes on while the window is hidden.
+        self.cut_news();
         // A new exe is in place: hidden (nothing is open) this process restarts into it; visible, a button does, and
         // until it is clicked the toast says so once.
         if update::ready() && self.owner && !self.quit {
             let asked = update::wants_restart();
-            if self.hidden || asked {
+            // Not under a cut still saving in the background: the restart would cancel it.
+            if self.hidden && self.video.cutting.is_none() || asked {
                 update::restart_later(asked);
                 self.quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2041,6 +2044,7 @@ impl eframe::App for App {
         instance::closing();
         self.tray = None;
         self.close_video(gl);
+        self.end_cut();
         // shortcut: last writer wins when two windows (single instance off) change settings; merge on save if that bites.
         if !bench::on() {
             let _ = self.settings.save();

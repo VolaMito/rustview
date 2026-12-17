@@ -129,7 +129,8 @@ pub fn percent() -> (&'static str, &'static str) {
 }
 
 /// Status messages that report a failure (the toast shows them in the danger color).
-const FAILED: [&str; 11] = [
+const FAILED: [&str; 12] = [
+    "Kesit kaydedilemedi: {}",
     "Duvar kâğıdı ayarlanamadı: {}",
     "\"{}\" açılamadı: {}",
     "Açılamadı: {}",
@@ -430,6 +431,21 @@ const ROWS: &[[&str; 5]] = &[
     ["video karesi", "video frame", "Videobild", "fotograma de vídeo", "image vidéo"],
     ["Kare kaydedildi: {}", "Frame saved: {}", "Bild gespeichert: {}", "Fotograma guardado: {}", "Image enregistrée\u{a0}: {}"],
     ["OpenGL yok", "No OpenGL", "Kein OpenGL", "No hay OpenGL", "OpenGL indisponible"],
+    // video.rs: the lossless cut
+    ["Başlangıcı işaretle", "Mark start", "Anfang markieren", "Marcar inicio", "Marquer le début"],
+    ["Bitişi işaretle", "Mark end", "Ende markieren", "Marcar final", "Marquer la fin"],
+    ["Kesiti kaydet", "Save clip", "Ausschnitt speichern", "Guardar fragmento", "Enregistrer l’extrait"],
+    ["Kesiti iptal et", "Cancel clip", "Ausschnitt abbrechen", "Cancelar fragmento", "Annuler l’extrait"],
+    ["İşaretleri temizle", "Clear marks", "Markierungen entfernen", "Borrar marcas", "Effacer les marques"],
+    ["Başlangıç: {}", "Start: {}", "Anfang: {}", "Inicio: {}", "Début\u{a0}: {}"],
+    ["Bitiş: {}", "End: {}", "Ende: {}", "Final: {}", "Fin\u{a0}: {}"],
+    ["Önce başlangıcı ve bitişi işaretle (I, O)", "Mark the start and end first (I, O)", "Zuerst Anfang und Ende markieren (I, O)", "Marca primero el inicio y el final (I, O)", "Marquez d’abord le début et la fin (I, O)"],
+    ["Kesit hazırlanıyor… %{}", "Preparing clip… {}%", "Ausschnitt wird vorbereitet… {}\u{a0}%", "Preparando fragmento… {}%", "Préparation de l’extrait… {}\u{a0}%"],
+    ["Kesit yazılıyor…", "Writing clip…", "Ausschnitt wird geschrieben…", "Escribiendo fragmento…", "Écriture de l’extrait…"],
+    ["Kesit kaydedildi: {}. Yeniden kodlanmadığı için önceki anahtar kareden başlar, birkaç saniye uzun olabilir.", "Clip saved: {}. As it isn't re-encoded, it starts at the previous keyframe and may be a few seconds longer.", "Ausschnitt gespeichert: {}. Da er nicht neu kodiert wird, beginnt er beim vorherigen Schlüsselbild und kann einige Sekunden länger sein.", "Fragmento guardado: {}. Como no se vuelve a codificar, empieza en el fotograma clave anterior y puede durar unos segundos más.", "Extrait enregistré\u{a0}: {}. Comme il n’est pas réencodé, il commence à l’image clé précédente et peut durer quelques secondes de plus."],
+    ["Kesit kaydedilemedi: {}", "Couldn't save the clip: {}", "Ausschnitt konnte nicht gespeichert werden: {}", "No se pudo guardar el fragmento: {}", "Impossible d’enregistrer l’extrait\u{a0}: {}"],
+    ["Kesit iptal edildi", "Clip cancelled", "Ausschnitt abgebrochen", "Fragmento cancelado", "Extrait annulé"],
+    ["video okunamadı", "the video couldn't be read", "das Video konnte nicht gelesen werden", "no se pudo leer el vídeo", "la vidéo n’a pas pu être lue"],
     // tray.rs
     ["Çıkış", "Exit", "Beenden", "Salir", "Quitter"],
     // update.rs: the last check, as the settings page shows it

@@ -643,7 +643,8 @@ pub fn toast(ctx: &egui::Context, text: &str, age: f64, life: f64, lift: f32) {
                 ui.set_max_width(width);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(icon).size(16.0).color(color));
-                    ui.add(egui::Label::new(egui::RichText::new(text).color(p.text)).truncate());
+                    // Wrapped, not cut: the saved cut's message explains itself in its second sentence.
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(p.text)).wrap());
                 });
             });
         });

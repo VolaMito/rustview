@@ -103,6 +103,11 @@ pub struct Video {
     vol_until: f64,
     /// A video being deleted: it goes to the Recycle Bin once mpv has closed it (`ends` passed this count) or after 3 s.
     deleting: Option<(PathBuf, u64, Instant)>,
+    /// The marked start and end of a cut (I, O), in the order they were set.
+    pub(super) cut: [Option<f64>; 2],
+    /// A cut being saved: its cancel flag and its thread's messages; the thread drops the sender when it is done.
+    /// Kept when the player goes: the cut has a core of its own.
+    pub(super) cutting: Option<(Arc<AtomicBool>, mpsc::Receiver<String>)>,
     /// From the creation context: mpv's render context needs it.
     pub gl_proc: Option<GetProc>,
 }
@@ -126,23 +131,26 @@ pub fn made() -> Option<Mpv> {
     CORE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.as_ref().ok().copied()
 }
 
+/// Every core of ours: no user config, scripts, youtube-dl, key bindings or on-screen controller (we are the UI),
+/// none of mpv's built-in Lua scripts (each is a thread and a Lua VM at startup).
+const QUIET: [(&str, &str); 13] = [
+    ("config", "no"),
+    ("terminal", "no"),
+    ("ytdl", "no"),
+    ("load-scripts", "no"),
+    ("input-default-bindings", "no"),
+    ("osc", "no"),
+    ("load-stats-overlay", "no"),
+    ("load-console", "no"),
+    ("load-auto-profiles", "no"),
+    ("load-select", "no"),
+    ("load-commands", "no"),
+    ("load-context-menu", "no"),
+    ("load-positioning", "no"),
+];
+
 fn options(s: &Settings) -> Vec<(&'static str, String)> {
     let fixed = [
-        // No user config, scripts, youtube-dl, key bindings or on-screen controller: we are the UI.
-        ("config", "no"),
-        ("terminal", "no"),
-        ("ytdl", "no"),
-        ("load-scripts", "no"),
-        ("input-default-bindings", "no"),
-        ("osc", "no"),
-        // mpv's built-in Lua scripts: each is a thread and a Lua VM at startup.
-        ("load-stats-overlay", "no"),
-        ("load-console", "no"),
-        ("load-auto-profiles", "no"),
-        ("load-select", "no"),
-        ("load-commands", "no"),
-        ("load-context-menu", "no"),
-        ("load-positioning", "no"),
         ("osd-level", "0"),
         ("osd-bar", "no"),
         ("vo", "libmpv"),
@@ -155,7 +163,7 @@ fn options(s: &Settings) -> Vec<(&'static str, String)> {
         // Western European (cp1252) only in letters German, Spanish and French never use.
         ("sub-codepage", "cp1254"),
     ];
-    let mut o: Vec<(&str, String)> = fixed.iter().map(|&(k, v)| (k, v.to_owned())).collect();
+    let mut o: Vec<(&str, String)> = QUIET.iter().chain(&fixed).map(|&(k, v)| (k, v.to_owned())).collect();
     // Subtitles in the UI language first.
     let slang = match lang::current() {
         lang::Lang::Tr => "tr,tur",
@@ -414,13 +422,140 @@ fn key(path: &Path) -> String {
     std::path::absolute(path).unwrap_or_else(|_| path.to_owned()).to_string_lossy().into_owned()
 }
 
-/// `<video name> 0.01.23.png` beside the video, numbered when taken.
-fn frame_name(video: &Path, pos: f64) -> PathBuf {
+/// `<video name> <label>.<ext>` beside the video, numbered when taken.
+fn beside(video: &Path, label: &str, ext: &str) -> PathBuf {
     let stem = video.file_stem().unwrap_or_default().to_string_lossy();
-    let base = format!("{stem} {}", clock(pos).replace(':', "."));
+    let base = format!("{stem} {label}");
     let dir = video.parent().unwrap_or(Path::new("."));
-    let name = |n: u32| dir.join(if n == 1 { format!("{base}.png") } else { format!("{base} ({n}).png") });
+    let name = |n: u32| dir.join(if n == 1 { format!("{base}.{ext}") } else { format!("{base} ({n}).{ext}") });
     (1..).map(name).find(|p| !p.exists()).unwrap_or_else(|| name(1))
+}
+
+/// A time as a file name can hold it: "1.23", "1.02.03".
+fn stamp(secs: f64) -> String {
+    clock(secs).replace(':', ".")
+}
+
+/// `<video name> 1.23.png`.
+fn frame_name(video: &Path, pos: f64) -> PathBuf {
+    beside(video, &stamp(pos), "png")
+}
+
+/// The two marks in order, when both are set and apart.
+fn span([a, b]: [Option<f64>; 2]) -> Option<[f64; 2]> {
+    let (a, b) = (a?, b?);
+    (a != b).then(|| [a.min(b), a.max(b)])
+}
+
+/// A cut keeps the source's container when it is one most players read; anything else goes into Matroska, which
+/// takes every codec.
+fn cut_ext(video: &Path) -> String {
+    let ext = video.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if ["mp4", "mkv", "webm", "mov"].contains(&ext.as_str()) { ext } else { "mkv".to_owned() }
+}
+
+/// How far the cache got from `a` to `b`, 0..=1 (it starts at the keyframe before `a`).
+fn filled(t: f64, [a, b]: [f64; 2]) -> f64 {
+    ((t - a) / (b - a)).clamp(0.0, 1.0)
+}
+
+/// `command_async` tag of the cut's write.
+const DUMP: u64 = 1;
+/// Without the cache growing this long, the cut gives up.
+const STALL: Duration = Duration::from_secs(15);
+
+/// Saves `span` of `src` beside it without re-encoding: a hidden core of its own (no window, no sound, no decoding
+/// for the screen) reads the span into its disk cache, then writes the cache out (`dump-cache`). Blocks: run it on a
+/// thread. `progress` gets the share read so far, then None while writing. Ok(None): cancelled, nothing left behind.
+fn cut(src: &Path, span: [f64; 2], aid: &str, sid: &str, cancel: &AtomicBool, progress: impl FnMut(Option<f64>)) -> Result<Option<PathBuf>, String> {
+    let size = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
+    let cache = std::env::temp_dir();
+    let own = [
+        ("vo", "null".to_owned()),
+        ("ao", "null".to_owned()),
+        ("hwdec", "no".to_owned()),
+        ("pause", "yes".to_owned()),
+        ("sub-auto", "no".to_owned()),
+        ("cache", "yes".to_owned()),
+        ("cache-on-disk", "yes".to_owned()),
+        ("demuxer-cache-dir", cache.to_string_lossy().into_owned()),
+        // Only a cap, never reached: the span is at most the whole file plus mpv's per-packet bookkeeping. The packets
+        // go to disk, not memory.
+        ("demuxer-max-bytes", (2 * size + (64 << 20)).to_string()),
+        ("cache-secs", (span[1] - span[0] + 5.0).to_string()),
+    ];
+    let options: Vec<(&str, String)> = QUIET.iter().map(|&(k, v)| (k, v.to_owned())).chain(own).collect();
+    let m = Mpv::new(&options)?;
+    let r = cut_with(m, src, span, aid, sid, cancel, progress);
+    unsafe { (api().mpv_terminate_destroy)(m.0) };
+    r
+}
+
+fn cut_with(m: Mpv, src: &Path, [a, b]: [f64; 2], aid: &str, sid: &str, cancel: &AtomicBool, mut progress: impl FnMut(Option<f64>)) -> Result<Option<PathBuf>, String> {
+    let r = m.command(&["loadfile", &src.to_string_lossy(), "replace", "-1", &format!("start={a},aid={aid},sid={sid}")]);
+    if r < 0 {
+        return Err(mpv::err(r));
+    }
+    let (mut restarted, mut grew) = (false, (f64::NEG_INFINITY, Instant::now()));
+    loop {
+        if cancel.load(Relaxed) {
+            return Ok(None);
+        }
+        let e = unsafe { &*(api().mpv_wait_event)(m.0, 0.1) };
+        match e.event_id {
+            mpv::EV_PLAYBACK_RESTART => restarted = true,
+            mpv::EV_END_FILE | mpv::EV_SHUTDOWN => {
+                let code = if e.event_id == mpv::EV_END_FILE { unsafe { (*(e.data as *const mpv::EventEndFile)).error } } else { 0 };
+                return Err(if code < 0 { mpv::err(code) } else { t("video okunamadı").to_owned() });
+            }
+            _ => {}
+        }
+        // Read until the cache holds `b` or stops reading (the file ended, or the read-ahead is met).
+        let end = restarted.then(|| m.get("demuxer-cache-time")?.parse::<f64>().ok()).flatten();
+        if let Some(end) = end {
+            if end >= b || m.get("demuxer-cache-idle").as_deref() == Some("yes") {
+                break;
+            }
+            progress(Some(filled(end, [a, b])));
+            if end > grew.0 {
+                grew = (end, Instant::now());
+            }
+        }
+        if grew.1.elapsed() > STALL {
+            return Err(t("video okunamadı").to_owned());
+        }
+    }
+    progress(None);
+    let label = format!("{}-{}", stamp(a), stamp(b));
+    let dir = src.parent().unwrap_or(Path::new("."));
+    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+    let mut why = String::new();
+    let ext = cut_ext(src);
+    // A container that cannot hold these codecs (H.264 in WebM, say) fails to start writing: then Matroska.
+    for ext in if ext == "mkv" { vec![ext] } else { vec![ext, "mkv".to_owned()] } {
+        let tmp = dir.join(format!("{stem} {label}.rustview-tmp.{ext}"));
+        m.command_async(DUMP, &["dump-cache", &a.to_string(), &b.to_string(), &tmp.to_string_lossy()]);
+        let mut aborted = false;
+        let reply = loop {
+            let e = unsafe { &*(api().mpv_wait_event)(m.0, 0.1) };
+            if e.event_id == mpv::EV_COMMAND_REPLY && e.reply_userdata == DUMP {
+                break e.error;
+            }
+            if cancel.load(Relaxed) && !std::mem::replace(&mut aborted, true) {
+                unsafe { (api().mpv_abort_async_command)(m.0, DUMP) };
+            }
+        };
+        if reply >= 0 && !cancel.load(Relaxed) {
+            let out = beside(src, &label, &ext);
+            return std::fs::rename(&tmp, &out).map(|()| Some(out)).map_err(|e| e.to_string());
+        }
+        let _ = std::fs::remove_file(&tmp);
+        if cancel.load(Relaxed) {
+            return Ok(None);
+        }
+        why = mpv::err(reply);
+    }
+    Err(why)
 }
 
 impl Video {
@@ -497,6 +632,10 @@ enum Act {
     Reveal,
     Delete,
     AddSubs,
+    MarkStart,
+    MarkEnd,
+    Cut,
+    ClearMarks,
 }
 
 fn toggle_fullscreen(ctx: &egui::Context) {
@@ -579,6 +718,10 @@ impl App {
             // A new file plays even if the last one was paused, and upright even if the last one was turned.
             p.mpv.command_async(0, &["set", "pause", "no"]);
             p.mpv.command_async(0, &["set", "video-rotate", "0"]);
+            // The last file's cut marks and their preview loop do not apply to this one.
+            p.mpv.command_async(0, &["set", "ab-loop-a", "no"]);
+            p.mpv.command_async(0, &["set", "ab-loop-b", "no"]);
+            v.cut = [None; 2];
             p.mpv.command_async(0, &["loadfile", &path.to_string_lossy(), "replace", "-1", &opts]);
         }
         {
@@ -763,29 +906,53 @@ impl App {
             egui::Popup::close_id(&ctx, egui::Popup::default_response_id(&more));
         }
         let v = &mut self.video;
+        // In the smallest windows the menu is taller than the room above its button: it scrolls there.
+        let room = (y - BTN / 2.0 - GAP - ctx.content_rect().top() - 2.0 * theme::L).max(120.0);
         egui::Popup::menu(&more).gap(GAP).show(|ui| {
-            ui.set_min_width(240.0);
-            if level >= 1 {
-                // The speed button dropped out of the bar: its choices come here.
-                let mut i = SPEEDS.iter().position(|s| (s - st.speed).abs() < 0.01).unwrap_or(2);
-                let items: Vec<String> = SPEEDS.iter().map(|s| speed_label(*s)).collect();
-                let items: Vec<(&str, &str)> = items.iter().map(|s| ("", s.as_str())).collect();
-                if theme::segmented(ui, ui.available_width(), &items, &mut i, false) {
-                    v.send(&["set", "speed", &SPEEDS[i].to_string()]);
+            egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                ui.set_min_width(240.0);
+                if level >= 1 {
+                    // The speed button dropped out of the bar: its choices come here.
+                    let mut i = SPEEDS.iter().position(|s| (s - st.speed).abs() < 0.01).unwrap_or(2);
+                    let items: Vec<String> = SPEEDS.iter().map(|s| speed_label(*s)).collect();
+                    let items: Vec<(&str, &str)> = items.iter().map(|s| ("", s.as_str())).collect();
+                    if theme::segmented(ui, ui.available_width(), &items, &mut i, false) {
+                        v.send(&["set", "speed", &SPEEDS[i].to_string()]);
+                    }
                 }
-            }
-            if level >= 3 && theme::menu_item(ui, t("Tekrarla"), Some(v.repeat), "").clicked() {
-                act = Some(Act::Repeat);
-            }
-            for (label, key, a) in [(t("Kareyi kaydet"), "S", Act::Shot), (t("Videoyu döndür"), "", Act::Rotate), (t("Klasörde göster"), "", Act::Reveal)] {
-                if theme::menu_item(ui, label, None, key).clicked() {
-                    act = Some(a);
+                if level >= 3 && theme::menu_item(ui, t("Tekrarla"), Some(v.repeat), "").clicked() {
+                    act = Some(Act::Repeat);
                 }
-            }
-            ui.separator();
-            if theme::danger_item(ui, t("Sil"), t("Delete")).clicked() {
-                act = Some(Act::Delete);
-            }
+                for (label, key, a) in [(t("Kareyi kaydet"), "S", Act::Shot), (t("Videoyu döndür"), "", Act::Rotate), (t("Klasörde göster"), "", Act::Reveal)] {
+                    if theme::menu_item(ui, label, None, key).clicked() {
+                        act = Some(a);
+                    }
+                }
+                ui.separator();
+                let running = v.cutting.is_some();
+                let save = if running { t("Kesiti iptal et") } else { t("Kesiti kaydet") };
+                let items = [
+                    (t("Başlangıcı işaretle"), "I", Act::MarkStart, true),
+                    (t("Bitişi işaretle"), "O", Act::MarkEnd, true),
+                    (save, "", Act::Cut, running || span(v.cut).is_some()),
+                    (t("İşaretleri temizle"), "", Act::ClearMarks, v.cut != [None; 2]),
+                ];
+                // The rows are as wide as their ui's content so far: each child ui starts as wide as the menu.
+                let width = ui.min_rect().width();
+                for (label, key, a, enabled) in items {
+                    let row = ui.add_enabled_ui(enabled, |ui| {
+                        ui.set_min_width(width);
+                        theme::menu_item(ui, label, None, key)
+                    });
+                    if row.inner.clicked() {
+                        act = Some(a);
+                    }
+                }
+                ui.separator();
+                if theme::danger_item(ui, t("Sil"), t("Delete")).clicked() {
+                    act = Some(Act::Delete);
+                }
+            });
         });
         let full = fullscreen(&ctx);
         let tip = if full { t("Tam ekrandan çık (F)") } else { t("Tam ekran (F)") };
@@ -848,6 +1015,10 @@ impl App {
             }
             Some(Act::Delete) => self.delete(),
             Some(Act::AddSubs) => self.add_subtitles(),
+            Some(Act::MarkStart) => self.mark(0),
+            Some(Act::MarkEnd) => self.mark(1),
+            Some(Act::Cut) => self.save_cut(&ctx),
+            Some(Act::ClearMarks) => self.clear_marks(),
             None => {}
         }
     }
@@ -873,9 +1044,17 @@ impl App {
         resp.widget_info(|| egui::WidgetInfo::slider(true, pos, t("Konum")));
         let h = ui.ctx().animate_bool_responsive(resp.id.with("hover"), resp.hovered() || resp.dragged());
         let (y, half) = (rect.center().y, 1.0 + h);
-        let x = if dur > 0.0 { egui::remap_clamp(pos as f32, 0.0..=dur as f32, x0..=x1) } else { x0 };
+        let at_x = |secs: f64| if dur > 0.0 { egui::remap_clamp(secs as f32, 0.0..=dur as f32, x0..=x1) } else { x0 };
+        let x = at_x(pos);
         let painter = ui.painter();
         painter.rect_filled(Rect::from_x_y_ranges(x0..=x1, y - half..=y + half), half, Color32::from_white_alpha(80));
+        // The cut's marks: a band between them under the played part, a tick at each.
+        if let Some([a, b]) = span(self.video.cut) {
+            painter.rect_filled(Rect::from_x_y_ranges(at_x(a)..=at_x(b), y - half - 2.0..=y + half + 2.0), 2.0, p.accent.gamma_multiply(0.45));
+        }
+        for mark in self.video.cut.into_iter().flatten() {
+            painter.rect_filled(Rect::from_center_size(pos2(at_x(mark), y), vec2(2.0, 14.0)), 1.0, Color32::WHITE);
+        }
         painter.rect_filled(Rect::from_x_y_ranges(x0..=x, y - half..=y + half), half, p.accent);
         painter.circle_filled(pos2(x, y), 6.0 + h, Color32::WHITE);
         painter.circle_filled(pos2(x, y), 3.5 + h, p.accent);
@@ -1046,14 +1225,90 @@ impl App {
             v.send(&["set", "speed", &SPEEDS[i].to_string()]);
         } else if pressed(Key::S) {
             self.save_frame();
+        } else if pressed(Key::I) || pressed(Key::O) {
+            self.mark(pressed(Key::O) as usize);
         } else {
             return false;
         }
         true
     }
 
+    /// Marks the start (0) or the end (1) of a cut where the video is; with both marked the span loops as a preview.
+    fn mark(&mut self, end: usize) {
+        let pos = self.video.state.pos;
+        self.video.cut[end] = Some(pos);
+        self.status = if end == 0 { t!("Başlangıç: {}", clock(pos)) } else { t!("Bitiş: {}", clock(pos)) };
+        if let Some([a, b]) = span(self.video.cut) {
+            self.video.send(&["set", "ab-loop-a", &a.to_string()]);
+            self.video.send(&["set", "ab-loop-b", &b.to_string()]);
+        }
+    }
+
+    fn clear_marks(&mut self) {
+        self.video.cut = [None; 2];
+        self.video.send(&["set", "ab-loop-a", "no"]);
+        self.video.send(&["set", "ab-loop-b", "no"]);
+    }
+
+    /// Starts saving the marked span on its own thread (`cut`), or cancels the one running.
+    pub(super) fn save_cut(&mut self, ctx: &egui::Context) {
+        if let Some((cancel, _)) = &self.video.cutting {
+            cancel.store(true, Relaxed);
+            return;
+        }
+        let (Some(span), Some(src)) = (span(self.video.cut), self.path.clone()) else {
+            self.status = t("Önce başlangıcı ve bitişi işaretle (I, O)").to_owned();
+            return;
+        };
+        // The tracks the player plays; ids of tracks inside the file are the same in the cut's core.
+        let on = |sub: bool| self.video.state.tracks.iter().find(|t| t.sub == sub && t.on).map(|t| t.id.to_string());
+        let (aid, sid) = (on(false).unwrap_or("auto".to_owned()), on(true).unwrap_or("no".to_owned()));
+        let (cancel, (tx, rx), ctx) = (Arc::new(AtomicBool::new(false)), mpsc::channel(), ctx.clone());
+        let stop = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let say = |text: String| {
+                let _ = tx.send(text);
+                ctx.request_repaint();
+            };
+            let mut last = String::new();
+            let done = cut(&src, span, &aid, &sid, &stop, |p| {
+                let text = match p {
+                    Some(p) => t!("Kesit hazırlanıyor… %{}", (p * 100.0) as u32),
+                    None => t("Kesit yazılıyor…").to_owned(),
+                };
+                if text != last {
+                    say(text.clone());
+                    last = text;
+                }
+            });
+            let name = |out: &Path| out.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            say(match done {
+                Ok(Some(out)) => t!("Kesit kaydedildi: {}. Yeniden kodlanmadığı için önceki anahtar kareden başlar, birkaç saniye uzun olabilir.", name(&out)),
+                Ok(None) => t("Kesit iptal edildi").to_owned(),
+                Err(e) => t!("Kesit kaydedilemedi: {}", e),
+            });
+        });
+        self.video.cutting = Some((cancel, rx));
+    }
+
+    /// Takes the running cut's messages into the status line; once it is done, the folder is listed anew (its file
+    /// joins the arrow keys).
+    pub(super) fn cut_news(&mut self) {
+        let Some((_, rx)) = &self.video.cutting else { return };
+        loop {
+            match rx.try_recv() {
+                Ok(text) => self.status = text,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    (self.video.cutting, self.listed) = (None, None);
+                    return;
+                }
+            }
+        }
+    }
+
     /// Saves the frame on screen as a PNG beside the video, never over an existing file.
-    fn save_frame(&mut self) {
+    pub(super) fn save_frame(&mut self) {
         let Some(path) = &self.path else { return };
         let out = frame_name(path, self.video.state.pos);
         if let Some(p) = &self.video.player {
@@ -1078,7 +1333,16 @@ impl App {
             keep_awake(false);
         }
         let v = &mut self.video;
-        *v = Video { err: v.err.take(), gl_proc: v.gl_proc.take(), ..Default::default() };
+        *v = Video { err: v.err.take(), gl_proc: v.gl_proc.take(), cutting: v.cutting.take(), ..Default::default() };
+    }
+
+    /// On exit: a running cut is cancelled and given up to 3 s to remove its file and core, so no half-written
+    /// file is left when the process ends under it.
+    pub(super) fn end_cut(&mut self) {
+        let Some((cancel, rx)) = self.video.cutting.take() else { return };
+        cancel.store(true, Relaxed);
+        let until = Instant::now() + Duration::from_secs(3);
+        while rx.recv_timeout(until.saturating_duration_since(Instant::now())).is_ok() {}
     }
 }
 
@@ -1135,6 +1399,189 @@ mod tests {
         assert_eq!(first, dir.join("tatil 1.23.png"));
         std::fs::write(&first, b"x").unwrap();
         assert_eq!(frame_name(&video, 83.9), dir.join("tatil 1.23 (2).png"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cut_names_marks_and_progress() {
+        assert_eq!(beside(Path::new(r"C:\v\yaz.MOV"), &format!("{}-{}", stamp(83.4), stamp(3723.0)), &cut_ext(Path::new("yaz.MOV"))), PathBuf::from(r"C:\v\yaz 1.23-1.02.03.mov"));
+        for (name, ext) in [("a.mp4", "mp4"), ("a.MKV", "mkv"), ("a.webm", "webm"), ("a.avi", "mkv"), ("a.ts", "mkv"), ("a", "mkv")] {
+            assert_eq!(cut_ext(Path::new(name)), ext, "{name}");
+        }
+        assert_eq!(span([Some(9.0), Some(4.0)]), Some([4.0, 9.0]));
+        assert_eq!(span([Some(4.0), Some(9.0)]), Some([4.0, 9.0]));
+        assert_eq!(span([Some(4.0), None]), None);
+        assert_eq!(span([Some(4.0), Some(4.0)]), None);
+        assert_eq!(filled(3.0, [4.0, 9.0]), 0.0, "the keyframe before the start");
+        assert_eq!(filled(6.5, [4.0, 9.0]), 0.5);
+        assert_eq!(filled(12.0, [4.0, 9.0]), 1.0);
+    }
+
+    /// Puts libmpv-2.dll next to the test exe (target\<profile>\deps), where `mpv::load` looks.
+    fn dll_here() {
+        let here = std::env::current_exe().unwrap().with_file_name("libmpv-2.dll");
+        if !here.exists() {
+            let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"vendor\libmpv-2.dll");
+            std::fs::hard_link(&src, &here).or_else(|_| std::fs::copy(&src, &here).map(drop)).unwrap();
+        }
+    }
+
+    /// A headless core: never a window or a sound.
+    fn headless(extra: &[(&'static str, &str)]) -> Mpv {
+        let o = QUIET.iter().chain(&[("vo", "null"), ("ao", "null")]).chain(extra).map(|&(k, v)| (k, v.to_owned()));
+        Mpv::new(&o.collect::<Vec<_>>()).unwrap()
+    }
+
+    fn wait_for(m: Mpv, id: c_int) -> bool {
+        let until = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < until {
+            let e = unsafe { &*(api().mpv_wait_event)(m.0, 1.0) };
+            if e.event_id == id {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A test video from mpv's encoder (no ffmpeg): a test picture with a keyframe each second and a sine tone.
+    fn encode(out: &Path, secs: u32, size: &str) {
+        let audio = format!("av://lavfi:sine=frequency=440:duration={secs}");
+        let file = out.to_string_lossy();
+        let m = headless(&[("o", &file), ("ovc", "libx264"), ("ovcopts", "g=30,preset=ultrafast"), ("vf", "format=yuv420p"), ("oac", "aac"), ("audio-files", &audio)]);
+        m.command(&["loadfile", &format!("av://lavfi:testsrc2=size={size}:rate=30:duration={secs}")]);
+        assert!(wait_for(m, mpv::EV_END_FILE));
+        // Writes the trailer.
+        unsafe { (api().mpv_terminate_destroy)(m.0) };
+        assert!(std::fs::metadata(out).unwrap().len() > 0);
+    }
+
+    /// Length, track types and the video's rotation of a file, read by a headless core.
+    fn probe(path: &Path) -> (f64, Vec<String>, String) {
+        let m = headless(&[("pause", "yes")]);
+        m.command(&["loadfile", &path.to_string_lossy()]);
+        assert!(wait_for(m, mpv::EV_PLAYBACK_RESTART), "{}", path.display());
+        let n: usize = m.get("track-list/count").unwrap().parse().unwrap();
+        let kinds = (0..n).map(|i| m.get(&format!("track-list/{i}/type")).unwrap()).collect();
+        let rotate = format!("demux {:?}, params {:?}", m.get("track-list/0/demux-rotation"), m.get("video-params/rotate"));
+        let dur = m.get("duration").unwrap().parse().unwrap();
+        unsafe { (api().mpv_terminate_destroy)(m.0) };
+        (dur, kinds, rotate)
+    }
+
+    /// Turns the first video track of an mp4 by 90° in its `tkhd` matrix, as phones store portrait videos.
+    fn rotate_mp4(path: &Path) {
+        let mut b = std::fs::read(path).unwrap();
+        let mut at = 0;
+        while let Some(i) = b[at..].windows(4).position(|w| w == b"tkhd").map(|i| i + at) {
+            // Version 0: the matrix 40 bytes after the type, width and height after it.
+            let m = i + 4 + 4 + 20 + 8 + 8;
+            if b[m + 36..m + 44] != [0; 8] {
+                let turned: [u32; 9] = [0, 0x0001_0000, 0, 0xFFFF_0000, 0, 0, 0, 0, 0x4000_0000];
+                for (k, v) in turned.iter().enumerate() {
+                    b[m + 4 * k..m + 4 * k + 4].copy_from_slice(&v.to_be_bytes());
+                }
+                break;
+            }
+            at = i + 4;
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn temp_files() -> std::collections::HashSet<std::ffi::OsString> {
+        std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.file_name()).collect()
+    }
+
+    /// Run with `cargo test --release -- --ignored cut_probe --nocapture`: needs vendor\libmpv-2.dll.
+    #[test]
+    #[ignore]
+    fn cut_probe() {
+        dll_here();
+        let dir = std::env::temp_dir().join(format!("rustview-kesit-ç-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("kaynak ş.mp4");
+        encode(&src, 10, "320x240");
+        let (dur, kinds, rotate) = probe(&src);
+        println!("source: {dur:.2} s, {kinds:?}, rotation {rotate}");
+
+        let before = temp_files();
+        let mut seen = Vec::new();
+        let started = Instant::now();
+        let out = cut(&src, [2.5, 6.5], "auto", "no", &AtomicBool::new(false), |p| seen.push(p)).unwrap().unwrap();
+        println!("cut in {:?}, progress {seen:?}", started.elapsed());
+        assert_eq!(out, dir.join("kaynak ş 0.02-0.06.mp4"));
+        assert_eq!(seen.last(), Some(&None), "writing comes last");
+        let (dur, kinds, _) = probe(&out);
+        println!("cut: {dur:.2} s, {kinds:?}");
+        assert!((4.0..=5.5).contains(&dur), "{dur}");
+        assert!(kinds.iter().any(|k| k == "video") && kinds.iter().any(|k| k == "audio"), "{kinds:?}");
+        let left: Vec<_> = temp_files().difference(&before).cloned().collect();
+        println!("new in %TEMP% after the cut: {left:?}");
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("rustview-tmp")));
+
+        // The same cut again: numbered, never over the first.
+        let again = cut(&src, [2.5, 6.5], "auto", "no", &AtomicBool::new(false), |_| {}).unwrap().unwrap();
+        assert_eq!(again, dir.join("kaynak ş 0.02-0.06 (2).mp4"));
+
+        // H.264 cannot go into WebM: the cut falls back to Matroska.
+        let webm = dir.join("h264.webm");
+        std::fs::copy(&src, &webm).unwrap();
+        let out = cut(&webm, [2.5, 6.5], "auto", "no", &AtomicBool::new(false), |_| {}).unwrap().unwrap();
+        assert_eq!(out, dir.join("h264 0.02-0.06.mkv"));
+        let (dur, kinds, _) = probe(&out);
+        println!("webm -> mkv: {dur:.2} s, {kinds:?}");
+        assert!((4.0..=5.5).contains(&dur) && kinds.len() >= 2, "{dur} {kinds:?}");
+
+        // A portrait phone video: is the rotation kept?
+        let turned = dir.join("dik.mp4");
+        std::fs::copy(&src, &turned).unwrap();
+        rotate_mp4(&turned);
+        println!("rotated source: {}", probe(&turned).2);
+        let out = cut(&turned, [2.5, 6.5], "auto", "no", &AtomicBool::new(false), |_| {}).unwrap().unwrap();
+        println!("rotated cut: {}", probe(&out).2);
+
+        // Cancelled at once: nothing written.
+        let before: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(cut(&src, [2.5, 6.5], "auto", "no", &AtomicBool::new(true), |_| {}), Ok(None));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A longer cut, for the process's memory and the time it takes: `-- --ignored cut_memory --nocapture`.
+    #[test]
+    #[ignore]
+    fn cut_memory() {
+        dll_here();
+        let dir = std::env::temp_dir().join(format!("rustview-kesit-uzun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("uzun.mkv");
+        let started = Instant::now();
+        encode(&src, 240, "1280x720");
+        println!("encoded {} MB in {:?}; working set {:.0} MB", std::fs::metadata(&src).unwrap().len() >> 20, started.elapsed(), bench::working_set_mb());
+        let before = temp_files();
+        let (started, mut peak, mut calls) = (Instant::now(), 0f64, 0);
+        let out = cut(&src, [10.0, 230.0], "auto", "no", &AtomicBool::new(false), |p| {
+            peak = peak.max(bench::working_set_mb());
+            calls += 1;
+            if p.is_none() {
+                println!("in %TEMP% while writing: {:?}", temp_files().difference(&before).collect::<Vec<_>>());
+            }
+        });
+        let out = out.unwrap().unwrap();
+        println!("cut {} MB in {:?}, {calls} progress calls; peak working set {peak:.0} MB, after {:.0} MB", std::fs::metadata(&out).unwrap().len() >> 20, started.elapsed(), bench::working_set_mb());
+        let (dur, kinds, _) = probe(&out);
+        println!("cut: {dur:.2} s, {kinds:?}");
+        assert!((219.0..=223.0).contains(&dur), "{dur}");
+        // Cancelled once writing has begun: the write is aborted and its file removed.
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let r = cut(&src, [10.0, 230.0], "auto", "no", &cancel, |p| cancel.store(p.is_none(), Relaxed));
+        println!("cancelled while writing after {:?}: {r:?}", started.elapsed());
+        assert_eq!(r, Ok(None));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files);
+        println!("new in %TEMP%: {:?}", temp_files().difference(&before).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

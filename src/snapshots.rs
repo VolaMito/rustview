@@ -166,6 +166,15 @@ fn snap(size: [f32; 2], theme: egui::Theme) {
     h.get_by_label(t("Diğer")).click();
     shot(&mut h, "16-video-diger");
     h.key_press(Key::Escape);
+    // Cut marks on the seek bar, the saved cut's long toast; then the menu with its cut items enabled.
+    h.state_mut().video.cut = [Some(2400.0), Some(1800.0)];
+    let name = "Yaz tatili 2026 - deniz kenarında uzun bir akşam yürüyüşü 30.00-40.00.mkv";
+    h.state_mut().status = t!("Kesit kaydedildi: {}. Yeniden kodlanmadığı için önceki anahtar kareden başlar, birkaç saniye uzun olabilir.", name);
+    shot(&mut h, "17-video-kesit");
+    h.get_by_label(t("Diğer")).click();
+    shot(&mut h, "17b-video-kesit-menu");
+    h.key_press(Key::Escape);
+    (h.state_mut().video.cut, h.state_mut().status) = ([None; 2], String::new());
 }
 
 /// A video, with made-up player state (no OpenGL here, so the frame is a white stand-in), a toast over it.

@@ -76,6 +76,7 @@ api! {
     mpv_set_option_string: fn(*mut Handle, *const c_char, *const c_char) -> c_int;
     mpv_command: fn(*mut Handle, *const *const c_char) -> c_int;
     mpv_command_async: fn(*mut Handle, u64, *const *const c_char) -> c_int;
+    mpv_abort_async_command: fn(*mut Handle, u64);
     mpv_get_property_string: fn(*mut Handle, *const c_char) -> *mut c_char;
     mpv_observe_property: fn(*mut Handle, u64, *const c_char, c_int) -> c_int;
     mpv_free: fn(*mut c_void);
@@ -155,7 +156,7 @@ impl Mpv {
         let (_owned, ptrs) = cstrs(args);
         unsafe { (api().mpv_command_async)(self.0, tag, ptrs.as_ptr()) };
     }
-    /// Blocks like `command`: event thread and bench script only.
+    /// Blocks like `command`: event thread, cut thread and bench script only.
     pub fn get(&self, name: &str) -> Option<String> {
         let name = CString::new(name).ok()?;
         let p = unsafe { (api().mpv_get_property_string)(self.0, name.as_ptr()) };
