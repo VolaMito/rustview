@@ -575,9 +575,12 @@ fn frames(path: &Path, stop: &AtomicBool) -> Option<(Vec<RgbaImage>, Vec<u32>)> 
     let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let all = match ext.as_str() {
-        "gif" => codecs::gif::GifDecoder::new(file).ok()?.into_frames(),
-        "webp" => Some(codecs::webp::WebPDecoder::new(file).ok()?).filter(|d| d.has_animation())?.into_frames(),
-        "png" => Some(codecs::png::PngDecoder::new(file).ok()?).filter(|d| d.is_apng().unwrap_or(false))?.apng().ok()?.into_frames(),
+        "gif" => checked(codecs::gif::GifDecoder::new(file).ok()?)?.into_frames(),
+        "webp" => checked(codecs::webp::WebPDecoder::new(file).ok()?).filter(|d| d.has_animation())?.into_frames(),
+        "png" => {
+            let png = codecs::png::PngDecoder::with_limits(file, image::Limits::default()).ok()?;
+            checked(png).filter(|d| d.is_apng().unwrap_or(false))?.apng().ok()?.into_frames()
+        }
         _ => return None,
     };
     let (mut imgs, mut delays, mut bytes) = (Vec::new(), Vec::new(), 0);
@@ -598,6 +601,16 @@ fn frames(path: &Path, stop: &AtomicBool) -> Option<(Vec<RgbaImage>, Vec<u32>)> 
         imgs.push(img);
     }
     (imgs.len() > 1).then_some((imgs, delays))
+}
+
+/// An animation decoder with `image`'s memory limits, which stop a frame claiming a size past the canvas from being
+/// allocated (a crafted GIF would abort the process). None for a canvas where two frames alone pass the frames' cap,
+/// or one EXIF turns: `decode` turns the first frame, the rest would play unturned.
+fn checked<D: ImageDecoder>(mut d: D) -> Option<D> {
+    d.set_limits(image::Limits::default()).ok()?;
+    let (w, h) = d.dimensions();
+    let upright = d.orientation().ok()? == image::metadata::Orientation::NoTransforms;
+    (upright && w as u64 * h as u64 * 4 * 2 <= UNDO_BYTES as u64).then_some(d)
 }
 
 /// The frame shown `t` ms into a looping animation with these delays, and the ms until the next one.
@@ -898,9 +911,7 @@ impl App {
     fn unshow(&mut self) {
         self.leave_video();
         // The frames go; a texture showing a later one is not kept for the neighbors, whose texture is the first.
-        if self.anim.take().is_some_and(|a| a.shown != 0) {
-            self.tex = None;
-        }
+        self.stop_anim();
         let stand_in = std::mem::take(&mut self.stand_in);
         if self.undo.is_empty()
             && !stand_in
@@ -968,8 +979,7 @@ impl App {
         let max = ctx.input(|i| i.max_texture_side) as u32;
         let fits = |img: &RgbaImage| self.img.as_ref().is_some_and(|i| i.dimensions() == img.dimensions() && i.width().max(i.height()) <= max);
         if self.path.as_ref() != Some(&a.path) || !fits(&a.frames[0]) {
-            self.anim = None;
-            return;
+            return self.stop_anim();
         }
         if self.panel || !self.undo.is_empty() || self.look != Look::default() {
             a.start = now;
@@ -987,6 +997,14 @@ impl App {
             a.shown = i;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(left));
+    }
+
+    /// Ends the animation; a texture showing a later frame than the first is rebuilt from `img` (the first, or the
+    /// edited image: editing holds the animation at the first frame).
+    fn stop_anim(&mut self) {
+        if self.anim.take().is_some_and(|a| a.shown != 0) {
+            self.tex = None;
+        }
     }
 
     /// The photos either side of the wanted or shown one, which preloading keeps ready.
@@ -1194,6 +1212,8 @@ impl App {
                 self.status = t!("Kaydedildi: {}", out.display());
                 // A preloaded copy of the overwritten file would show the old pixels.
                 self.cache.retain(|p| p.path != out);
+                // The file is the edited still now; its old frames would play again once the undo steps are gone.
+                self.stop_anim();
                 self.bytes = std::fs::metadata(&out).map_or(0, |m| m.len());
                 self.path = Some(out);
                 self.list();
@@ -2112,6 +2132,42 @@ mod tests {
             RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).save(dir.join(name)).unwrap();
             assert!(frames(&dir.join(name), &AtomicBool::new(false)).is_none(), "{name}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn huge_gif_frames_are_refused_not_allocated() {
+        let dir = folder("huge-gif");
+        // A 1×1 canvas with a 1×1 frame (so `decode` takes it), then a frame claiming 12000×12000 (576 MB).
+        let frame = |w: &[u8; 4]| [&[0x2C, 0, 0, 0, 0][..], w, &[0, 2, 2, 0x44, 1, 0]].concat();
+        let gif = [&b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xFF\xFF\xFF"[..], &frame(b"\x01\0\x01\0"), &frame(b"\xE0\x2E\xE0\x2E"), b";"].concat();
+        let path = dir.join("a.gif");
+        std::fs::write(&path, &gif).unwrap();
+        assert_eq!(decode(&path).unwrap().dimensions(), (1, 1));
+        assert!(frames(&path, &AtomicBool::new(false)).is_none());
+        let decoder = checked(image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&gif)).unwrap()).unwrap();
+        let second = image::AnimationDecoder::into_frames(decoder).nth(1).unwrap();
+        assert!(matches!(second, Err(image::ImageError::Limits(_))), "refused before allocating");
+        // A 6000×6000 canvas: two frames alone pass the cap, so it is not animated at all.
+        let big = [&gif[..6], b"\x70\x17\x70\x17", &gif[10..]].concat();
+        assert!(checked(image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&big)).unwrap()).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_ends_the_animation() {
+        let dir = folder("save-anim");
+        let path = dir.join("a.gif");
+        let ctx = egui::Context::default();
+        let mut app = App::new(Loader::new());
+        let img = RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]));
+        let tex = Tex::Egui(ctx.load_texture("t", ColorImage::from_rgba_unmultiplied([4, 4], img.as_raw()), TextureOptions::LINEAR));
+        let (_, rx) = mpsc::channel();
+        let anim = Anim { path: path.clone(), rx, stop: Arc::default(), frames: vec![img.clone(); 3], delays: vec![100; 3], start: 0.0, shown: 2 };
+        (app.path, app.img, app.tex, app.anim) = (Some(path.clone()), Some(img), Some(tex), Some(anim));
+        app.write(path.clone());
+        assert!(path.exists(), "{}", app.status);
+        assert!(app.anim.is_none() && app.tex.is_none(), "the old frames no longer play, the texture comes from `img`");
         let _ = std::fs::remove_dir_all(dir);
     }
 

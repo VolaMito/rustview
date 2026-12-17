@@ -11,12 +11,14 @@ struct Tiff<'a> {
     little: bool,
 }
 
-/// One directory entry: its tag, type and count, and where its value starts (bounds already checked).
+/// One directory entry: its tag, type and count, and where its value starts and its length in bytes (bounds
+/// already checked).
 struct Entry {
     tag: usize,
     kind: usize,
     count: usize,
     at: usize,
+    len: usize,
 }
 
 impl<'a> Tiff<'a> {
@@ -61,7 +63,7 @@ impl<'a> Tiff<'a> {
                 let total = size.checked_mul(count)?;
                 let at = if total <= 4 { e + 8 } else { self.num(e + 8, 4)? };
                 self.b.get(at..at.checked_add(total)?)?;
-                Some(Entry { tag, kind, count, at })
+                Some(Entry { tag, kind, count, at, len: total })
             })
             .collect()
     }
@@ -94,13 +96,30 @@ impl<'a> Tiff<'a> {
     }
 }
 
-/// Unlinks IFD1, which holds the camera's thumbnail of the photo before any edit, where a face blurred or cropped
-/// away would still show. None when the block is not readable that far (then it is not kept at all).
+/// Wipes the camera's pictures of the photo before any edit, where a face blurred or cropped away would still show:
+/// IFD1's thumbnail is zeroed and unlinked, the MakerNote (where cameras keep previews of their own) zeroed.
+/// None when the block is not readable that far (then it is not kept at all).
 pub fn drop_thumbnail(exif: &mut [u8]) -> Option<()> {
-    let link = {
-        let tiff = Tiff::new(exif)?;
-        tiff.link(tiff.ifd0()?)?
+    let (link, wipe) = {
+        let t = Tiff::new(exif)?;
+        let ifd0 = t.ifd0()?;
+        let link = t.link(ifd0)?;
+        let mut wipe = Vec::new();
+        if let Some(ifd1) = t.num(link, 4).filter(|&at| at != 0) {
+            let e = t.entries(ifd1);
+            let int = |tag| e.iter().find(|e| e.tag == tag).and_then(|e| t.int(e));
+            if let (Some(at), Some(len)) = (int(0x0201), int(0x0202)) {
+                // A thumbnail cut short by the block's end still loses what is there.
+                wipe.push(at.min(exif.len())..at.saturating_add(len).min(exif.len()));
+            }
+        }
+        let sub = t.entries(ifd0).iter().find(|e| e.tag == 0x8769).and_then(|e| t.int(e));
+        wipe.extend(sub.map(|at| t.entries(at)).unwrap_or_default().iter().filter(|e| e.tag == 0x927C).map(|e| e.at..e.at + e.len));
+        (link, wipe)
     };
+    for range in wipe {
+        exif[range].fill(0);
+    }
     exif.get_mut(link..link.checked_add(4)?)?.fill(0);
     Some(())
 }
@@ -301,6 +320,39 @@ mod tests {
         for bad in [&b"II*\0\xF0\0\0\0"[..], b"II*\0\x08\0\0\0\x02\0", b"Exif\0\0II*\0\x08\0\0\0\0\0\0\0\0\0", b"", b"II*\0\xFF\xFF\xFF\xFF"] {
             assert!(drop_thumbnail(&mut bad.to_vec()).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn thumbnail_and_maker_note_bytes_are_wiped() {
+        for little in [true, false] {
+            let u16b = |v: u16| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+            let u32b = |v: u32| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+            let ifd0 = vec![(0x010F, 2, 6, b"Canon\0".to_vec())];
+            let exif = vec![(0x927C, 7, 8, b"PREVIEW!".to_vec()), (0xA434, 2, 12, b"RF50mm F1.8\0".to_vec())];
+            let mut b = block(little, &[ifd0, exif]);
+            // IFD1 at the end, linked from IFD0: the thumbnail's offset and length, then its bytes.
+            let (ifd1, link) = (b.len(), Tiff::new(&b).unwrap().link(8).unwrap());
+            b[link..link + 4].copy_from_slice(&u32b(ifd1 as u32));
+            b.extend(u16b(2));
+            for (tag, v) in [(0x0201, ifd1 + 2 + 24 + 4), (0x0202, 6)] {
+                b.extend(u16b(tag).into_iter().chain(u16b(4)).chain(u32b(1)).chain(u32b(v as u32)));
+            }
+            b.extend(u32b(0));
+            b.extend(b"\xFF\xD8THMB");
+            drop_thumbnail(&mut b).unwrap();
+            assert!(b.ends_with(&[0; 6]) && b[link..link + 4] == [0; 4], "thumbnail gone and unlinked");
+            assert!(!b.windows(8).any(|w| w == b"PREVIEW!"), "maker note gone");
+            let f = read(&b);
+            assert_eq!((f.camera.as_deref(), f.lens.as_deref()), (Some("Canon"), Some("RF50mm F1.8")), "other tags kept");
+        }
+        // A thumbnail length past the block's end: what is there goes, no panic.
+        let mut b = block(true, &[vec![(0x010F, 2, 6, b"Canon\0".to_vec())]]);
+        let (ifd1, link) = (b.len() as u32, Tiff::new(&b).unwrap().link(8).unwrap());
+        b[link..link + 4].copy_from_slice(&ifd1.to_le_bytes());
+        b.extend([2, 0, 1, 2, 4, 0, 1, 0, 0, 0].iter().chain(&(ifd1 + 30).to_le_bytes()));
+        b.extend([2, 2, 4, 0, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0, 0xAB, 0xCD]);
+        drop_thumbnail(&mut b).unwrap();
+        assert!(b.ends_with(&[0, 0]));
     }
 
     #[test]
