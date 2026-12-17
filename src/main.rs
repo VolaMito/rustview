@@ -28,6 +28,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage, imageops};
 use lang::{k, t};
 use settings::Settings;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use theme::{Btn, icon_button};
 
@@ -501,6 +502,111 @@ fn texture(ctx: &egui::Context, frame: &mut eframe::Frame, img: &RgbaImage, opaq
     Tex::Gl(frame.register_native_glow_texture(tex), tex)
 }
 
+/// Puts the next frame of an animation into the texture `texture` made from its first: same size, never reduced
+/// (`App::animate` checks), so the one texture is reused instead of a new one per frame.
+fn refill(tex: &mut Tex, frame: &eframe::Frame, img: &RgbaImage) {
+    use glow::HasContext;
+    let pixels = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    match tex {
+        Tex::Egui(handle) => handle.set(pixels, TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR }),
+        Tex::Gl(_, tex) => {
+            if let Some(gl) = frame.gl() {
+                let (w, h) = (img.width() as i32, img.height() as i32);
+                unsafe {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
+                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(pixels.as_raw())));
+                    gl.generate_mipmap(glow::TEXTURE_2D);
+                }
+            }
+        }
+    }
+}
+
+/// Types that may hold an animation; anything else (every JPEG) never starts a frame decode.
+fn animatable(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["gif", "webp", "png"].iter().any(|a| e.eq_ignore_ascii_case(a)))
+}
+
+/// All frames of an animated GIF, WebP or PNG and how long each shows (ms); None for a still one (a single frame,
+/// or no animation in the header) or once `stop` is set.
+fn frames(path: &Path, stop: &AtomicBool) -> Option<(Vec<RgbaImage>, Vec<u32>)> {
+    use image::{AnimationDecoder, codecs};
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let all = match ext.as_str() {
+        "gif" => codecs::gif::GifDecoder::new(file).ok()?.into_frames(),
+        "webp" => Some(codecs::webp::WebPDecoder::new(file).ok()?).filter(|d| d.has_animation())?.into_frames(),
+        "png" => Some(codecs::png::PngDecoder::new(file).ok()?).filter(|d| d.is_apng().unwrap_or(false))?.apng().ok()?.into_frames(),
+        _ => return None,
+    };
+    let (mut imgs, mut delays, mut bytes) = (Vec::new(), Vec::new(), 0);
+    for f in all {
+        let Ok(f) = f else { break };
+        if stop.load(Relaxed) {
+            return None;
+        }
+        let (n, d) = f.delay().numer_denom_ms();
+        let img = f.into_buffer();
+        bytes += img.as_raw().len();
+        // shortcut: frames past 256 MB are dropped and what was decoded loops; stream frames if long animations matter.
+        if bytes > UNDO_BYTES && !imgs.is_empty() {
+            break;
+        }
+        // Shorter than 20 ms means "as fast as possible", which browsers show at 100 ms.
+        delays.push(Some(n / d.max(1)).filter(|&ms| ms >= 20).unwrap_or(100));
+        imgs.push(img);
+    }
+    (imgs.len() > 1).then_some((imgs, delays))
+}
+
+/// The frame shown `t` ms into a looping animation with these delays, and the ms until the next one.
+fn frame_at(delays: &[u32], t: u64) -> (usize, u64) {
+    let mut t = t % delays.iter().map(|&d| d as u64).sum::<u64>().max(1);
+    for (i, &d) in delays.iter().enumerate() {
+        if t < d as u64 {
+            return (i, d as u64 - t);
+        }
+        t -= d as u64;
+    }
+    (0, 100)
+}
+
+/// The shown file's animation: the first frame is the photo `decode` gave, as for any file; the rest come from
+/// their own thread once it is on screen (`App::animate`).
+struct Anim {
+    path: PathBuf,
+    rx: mpsc::Receiver<(Vec<RgbaImage>, Vec<u32>)>,
+    stop: Arc<AtomicBool>,
+    frames: Vec<RgbaImage>,
+    delays: Vec<u32>,
+    /// egui time the first frame (re)started, and the frame in `App::tex`.
+    start: f64,
+    shown: usize,
+}
+
+impl Anim {
+    fn start(path: PathBuf, ctx: egui::Context) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (file, halt) = (path.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            if let Some(found) = frames(&file, &halt) {
+                let _ = tx.send(found);
+            }
+            // Before the wake-up, so that frame sees the end: a still file ends its `Anim` there.
+            drop(tx);
+            ctx.request_repaint();
+        });
+        Self { path, rx, stop, frames: Vec::new(), delays: Vec::new(), start: 0.0, shown: 0 }
+    }
+}
+
+impl Drop for Anim {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
 /// A native Yes/No question; true only for Yes. Our own labels: Windows' would be in its language, not the app's.
 fn confirm(title: &str, text: String) -> bool {
     let dialog = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title(title).set_description(text);
@@ -558,6 +664,8 @@ struct App {
     redo: Vec<RgbaImage>,
     /// Rebuilt from `img` whenever it is None.
     tex: Option<Tex>,
+    /// The shown GIF, WebP or PNG's frames while they decode and once it is animated.
+    anim: Option<Anim>,
     /// Small copy of `img` and its texture with `look` applied, shown while `look` is not applied yet.
     thumb: Option<RgbaImage>,
     preview: Option<Tex>,
@@ -652,6 +760,7 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             tex: None,
+            anim: None,
             thumb: None,
             preview: None,
             loader,
@@ -738,6 +847,10 @@ impl App {
     /// remembers where it was left.
     fn unshow(&mut self) {
         self.leave_video();
+        // The frames go; a texture showing a later one is not kept for the neighbors, whose texture is the first.
+        if self.anim.take().is_some_and(|a| a.shown != 0) {
+            self.tex = None;
+        }
         let stand_in = std::mem::take(&mut self.stand_in);
         if self.undo.is_empty()
             && !stand_in
@@ -784,6 +897,46 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    /// Shows the animation's frame for now and wakes for the next; nothing for a still photo. Editing works on the
+    /// first frame, so meanwhile it stands there and plays from the start again after.
+    fn animate(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let Some(a) = &mut self.anim else { return };
+        let now = ctx.input(|i| i.time);
+        if a.frames.is_empty() {
+            match a.rx.try_recv() {
+                Ok((frames, delays)) => (a.frames, a.delays, a.start) = (frames, delays, now),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.anim = None;
+                    return;
+                }
+            }
+        }
+        // Not this file's (it was deleted), or frames the texture cannot take as they are: the first frame stays.
+        let max = ctx.input(|i| i.max_texture_side) as u32;
+        let fits = |img: &RgbaImage| self.img.as_ref().is_some_and(|i| i.dimensions() == img.dimensions() && i.width().max(i.height()) <= max);
+        if self.path.as_ref() != Some(&a.path) || !fits(&a.frames[0]) {
+            self.anim = None;
+            return;
+        }
+        if self.panel || !self.undo.is_empty() || self.look != Look::default() {
+            a.start = now;
+            if std::mem::take(&mut a.shown) != 0 {
+                self.tex = None;
+            }
+            return;
+        }
+        let (i, left) = frame_at(&a.delays, ((now - a.start) * 1000.0) as u64);
+        if i != a.shown {
+            match &mut self.tex {
+                Some(tex) => refill(tex, frame, &a.frames[i]),
+                None => self.tex = Some(texture(ctx, frame, &a.frames[i], false)),
+            }
+            a.shown = i;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(left));
     }
 
     /// The photos either side of the wanted or shown one, which preloading keeps ready.
@@ -956,7 +1109,9 @@ impl App {
     fn save(&mut self) {
         let Some(path) = self.path.clone() else { return };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if confirm(t("Kaydet"), t!("\"{}\" dosyasının üzerine yazılsın mı? Önceki hâli geri getirilemez.", name)) {
+        // Its frames may still be decoding: a still file's `anim` ends within a frame of being shown.
+        let animated = if self.anim.as_ref().is_some_and(|a| a.path == path) { t("\nBu hareketli bir resim: kaydedince yalnız ilk kare kalır.") } else { "" };
+        if confirm(t("Kaydet"), t!("\"{}\" dosyasının üzerine yazılsın mı? Önceki hâli geri getirilemez.", name) + animated) {
             self.write(path);
         }
     }
@@ -1204,7 +1359,8 @@ impl App {
                     b if b >= 1 << 20 => t!("{} MB", format!("{:.1}", b as f64 / (1 << 20) as f64)),
                     b => t!("{} KB", b.div_ceil(1024)),
                 };
-                let facts = format!("{kind}   ·   {} × {}   ·   {size}", img.width(), img.height());
+                let frames = self.anim.as_ref().filter(|a| a.frames.len() > 1).map_or(String::new(), |a| format!("   ·   {}", t!("{} kare", a.frames.len())));
+                let facts = format!("{kind}   ·   {} × {}   ·   {size}{frames}", img.width(), img.height());
                 ui.add(egui::Label::new(RichText::new(facts).color(p.text2).size(12.0)).truncate());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1589,6 +1745,9 @@ impl eframe::App for App {
             }
             self.list();
             self.request();
+            if let Some(path) = self.path.as_ref().filter(|p| animatable(p)) {
+                self.anim = Some(Anim::start(path.clone(), ctx.clone()));
+            }
             if let Some(path) = self.record.take()
                 && self.path.as_ref() == Some(&path)
             {
@@ -1596,6 +1755,7 @@ impl eframe::App for App {
             }
         }
         self.poll(&ctx, frame);
+        self.animate(&ctx, frame);
         if std::mem::take(&mut self.start_hidden) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             // Started with Windows: the start-up memory goes back too.
@@ -1844,6 +2004,42 @@ mod tests {
             assert!(close, "{name}: same pixels");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn animated_gif_gives_its_frames_and_delays() {
+        use image::{Delay, Frame, codecs::gif::GifEncoder};
+        let dir = folder("gif");
+        let path = dir.join("a.gif");
+        let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let parts = colors.iter().zip([50, 10, 200]).map(|(c, ms)| Frame::from_parts(RgbaImage::from_pixel(8, 6, image::Rgba(*c)), 0, 0, Delay::from_numer_denom_ms(ms, 1)));
+        GifEncoder::new(std::fs::File::create(&path).unwrap()).encode_frames(parts).unwrap();
+        let (imgs, delays) = frames(&path, &AtomicBool::new(false)).expect("three frames");
+        assert_eq!(imgs.len(), 3);
+        assert_eq!(delays, [50, 100, 200], "10 ms is shown as 100 ms");
+        assert!(imgs[0] == decode(&path).unwrap(), "the first frame is the photo the viewer shows");
+        assert!(imgs[0].pixels().all(|p| p[0] > 200 && p[1] < 50 && p[2] < 50 && p[3] == 255));
+        assert!(frames(&path, &AtomicBool::new(true)).is_none(), "stopped");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn still_files_are_not_animated() {
+        let dir = folder("still");
+        assert!(!animatable(Path::new("a.jpg")) && !animatable(Path::new("a.jpeg")) && animatable(Path::new("A.GIF")) && animatable(Path::new("a.webp")));
+        for name in ["a.png", "a.gif", "a.webp"] {
+            RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).save(dir.join(name)).unwrap();
+            assert!(frames(&dir.join(name), &AtomicBool::new(false)).is_none(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn animation_frame_at_a_time() {
+        let delays = [50, 100, 200];
+        for (t, want) in [(0, (0, 50)), (49, (0, 1)), (50, (1, 100)), (349, (2, 1)), (350, (0, 50)), (400, (1, 100))] {
+            assert_eq!(frame_at(&delays, t), want, "{t} ms");
+        }
     }
 
     #[test]
