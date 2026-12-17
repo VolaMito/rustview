@@ -271,6 +271,30 @@ fn decode(path: &Path) -> image::ImageResult<RgbaImage> {
     Ok(img.into_rgba8())
 }
 
+/// The ICC profile and EXIF of `path`, for a save to keep. The pixels were turned upright on decode, so EXIF's
+/// orientation becomes "upright" too; else other viewers would turn them a second time.
+fn metadata(path: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let Some(mut decoder) = ImageReader::open(path).and_then(|r| r.with_guessed_format()).ok().and_then(|r| r.into_decoder().ok()) else {
+        return (None, None);
+    };
+    let mut exif = decoder.exif_metadata().ok().flatten();
+    if let Some(exif) = &mut exif {
+        let _ = image::metadata::Orientation::remove_from_exif_chunk(exif);
+    }
+    (decoder.icc_profile().ok().flatten(), exif)
+}
+
+/// An encoder that writes them; one that cannot only loses them, the save still goes ahead.
+fn with_metadata<E: image::ImageEncoder>(mut encoder: E, icc: Option<Vec<u8>>, exif: Option<Vec<u8>>) -> E {
+    if let Some(icc) = icc {
+        let _ = encoder.set_icc_profile(icc);
+    }
+    if let Some(exif) = exif {
+        let _ = encoder.set_exif_metadata(exif);
+    }
+    encoder
+}
+
 /// Color JPEGs straight to RGBA: a quarter faster than `image`'s RGB decode and conversion.
 /// None leaves everything else, broken files included, to `image` and its error messages.
 fn jpeg(bytes: &[u8]) -> Option<RgbaImage> {
@@ -943,15 +967,22 @@ impl App {
         let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("png").to_owned();
         // Encode into a temporary file first, so a failed save never leaves the target half written.
         let tmp = out.with_extension(format!("rustview-tmp.{ext}"));
-        let result = if ["jpg", "jpeg", "jfif"].iter().any(|j| ext.eq_ignore_ascii_case(j)) {
-            use image::buffer::ConvertBuffer;
-            // The crate's default quality (75) is visibly lossy; JPEG also has no alpha.
-            std::fs::File::create(&tmp).map_err(image::ImageError::IoError).and_then(|file| {
-                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), quality);
+        // Read from the original only now, so opening a photo never pays for it.
+        let (icc, exif) = self.path.as_deref().map(metadata).unwrap_or_default();
+        let create = || std::fs::File::create(&tmp).map(std::io::BufWriter::new).map_err(image::ImageError::IoError);
+        let result = match ext.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" | "jfif" => create().and_then(|file| {
+                use image::buffer::ConvertBuffer;
+                // The crate's default quality (75) is visibly lossy; JPEG also has no alpha.
+                // EXIF must fit one APP1 segment (as from a JPEG it does); past it the encoder writes a wrong length.
+                let exif = exif.filter(|e| e.len() <= 65_527);
+                let encoder = with_metadata(image::codecs::jpeg::JpegEncoder::new_with_quality(file, quality), icc, exif);
                 ConvertBuffer::<image::RgbImage>::convert(img).write_with_encoder(encoder)
-            })
-        } else {
-            img.save(&tmp)
+            }),
+            "png" => create().and_then(|file| img.write_with_encoder(with_metadata(image::codecs::png::PngEncoder::new(file), icc, exif))),
+            "webp" => create().and_then(|file| img.write_with_encoder(with_metadata(image::codecs::webp::WebPEncoder::new_lossless(file), icc, exif))),
+            // BMP and GIF carry neither.
+            _ => img.save(&tmp),
         };
         match result.and_then(|()| std::fs::rename(&tmp, &out).map_err(image::ImageError::IoError)) {
             Ok(()) => {
@@ -1528,8 +1559,10 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.leave() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                // A cancelled "Çıkış" must not turn the next close of the window into an exit.
+                // A cancelled "Çıkış" must not turn the next close of the window into an exit, nor a cancelled
+                // "Yeniden başlat" any later exit into a relaunch.
                 self.quit = false;
+                update::disarm();
             } else if self.owner && self.settings.keep_running && !self.quit {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide(ctx, frame);
@@ -1780,6 +1813,37 @@ mod tests {
         slow.apply_orientation(orientation);
         assert!(fast == slow.into_rgba8(), "same pixels as the image crate");
         assert!(jpeg(b"\x89PNG\r\n").is_none() && jpeg(&bytes[..40]).is_none());
+    }
+
+    #[test]
+    fn save_keeps_exif_upright() {
+        let dir = folder("exif");
+        let mut bytes = Vec::new();
+        let src = image::RgbImage::from_fn(20, 10, |x, y| image::Rgb([x as u8 * 12, y as u8 * 25, 90]));
+        src.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
+        // Little-endian EXIF, two entries: orientation 6 (turn 90° clockwise) and Software "rv1".
+        let exif = b"\xFF\xE1\x00\x2EExif\0\0II*\0\x08\0\0\0\x02\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\x31\x01\x02\0\x04\0\0\0rv1\0\0\0\0\0";
+        bytes.splice(2..2, exif.iter().copied());
+        let path = dir.join("a.jpg");
+        std::fs::write(&path, &bytes).unwrap();
+        let upright = decode(&path).unwrap();
+        assert_eq!(upright.dimensions(), (10, 20));
+        let mut app = App::new(Loader::new());
+        (app.path, app.img) = (Some(path), Some(upright.clone()));
+        // JPEG, then PNG from that JPEG.
+        for name in ["b.jpg", "c.png"] {
+            app.write(dir.join(name));
+            assert_eq!(app.path, Some(dir.join(name)), "{}", app.status);
+            let mut decoder = ImageReader::open(dir.join(name)).unwrap().with_guessed_format().unwrap().into_decoder().unwrap();
+            let exif = decoder.exif_metadata().unwrap().expect("EXIF kept");
+            assert!(exif.windows(4).any(|w| w == b"rv1\0"), "{name}: the other tag kept");
+            assert_eq!(image::metadata::Orientation::from_exif_chunk(&exif), Some(image::metadata::Orientation::NoTransforms), "{name}");
+            let saved = decode(&dir.join(name)).unwrap();
+            assert_eq!(saved.dimensions(), (10, 20), "{name}: not turned again");
+            let close = saved.pixels().zip(upright.pixels()).all(|(a, b)| a.0.iter().zip(b.0).all(|(x, y)| x.abs_diff(y) < 40));
+            assert!(close, "{name}: same pixels");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

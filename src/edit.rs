@@ -171,7 +171,7 @@ pub fn blur_region(img: &mut RgbaImage, [x, y, w, h]: [u32; 4], sigma: f32) {
 /// Segoe UI from Windows: has Turkish letters, and nothing to bundle.
 pub fn font() -> Option<&'static FontVec> {
     static FONT: OnceLock<Option<FontVec>> = OnceLock::new();
-    FONT.get_or_init(|| FontVec::try_from_vec(std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").ok()?).ok())
+    FONT.get_or_init(|| FontVec::try_from_vec(std::fs::read(crate::theme::font_file("segoeui.ttf")).ok()?).ok())
         .as_ref()
 }
 

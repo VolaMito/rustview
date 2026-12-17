@@ -52,8 +52,9 @@ impl State {
     /// The last check's result for the settings page; None before the first one.
     pub fn text(&self) -> Option<String> {
         Some(match self.outcome.as_str() {
-            "current" => t!("Son denetim {}: güncel.", self.when),
-            "installed" => t!("Son denetim {}: {} kuruldu, bir sonraki açılışta kullanılacak.", self.when, self.version),
+            // Once restarted into the installed version, it is no longer waiting for the next start.
+            "installed" if version(&format!("v{}", self.version)).is_some_and(|v| v > current()) => t!("Son denetim {}: {} kuruldu, bir sonraki açılışta kullanılacak.", self.when, self.version),
+            "current" | "installed" => t!("Son denetim {}: güncel.", self.when),
             "available" => t!("Son denetim {}: {} çıktı; bu klasöre yazılamadığı için kendiliğinden kurulamıyor.", self.when, self.version),
             "failed" => t!("Son denetim {}: denetlenemedi, yarın yeniden denenecek.", self.when),
             // Also a file from before this format, whose third line was the Turkish sentence.
@@ -396,7 +397,8 @@ enum Outcome {
 type Get<'a> = &'a dyn Fn(&str, usize) -> Result<(u32, Vec<u8>), String>;
 
 /// Asks for the latest release and, if it is newer than `have`, replaces `exe` with its verified `rustview.exe`.
-/// Nothing is left behind on failure: the temporary file goes, `exe` stays as it was.
+/// Nothing is left behind on failure: the temporary file goes, `exe` stays as it was. Should a failed swap ever leave
+/// no `exe`, the verified `.new` is never deleted: it is the only rustview.exe there is.
 fn run(get: Get, exe: &Path, have: [u64; 3]) -> Result<Outcome, String> {
     let (status, body) = get(API, 1 << 20)?;
     // No release published yet.
@@ -415,12 +417,15 @@ fn run(get: Get, exe: &Path, have: [u64; 3]) -> Result<Outcome, String> {
         return Err(format!("{}: unexpected asset URLs", r.tag));
     }
     let new = exe.with_extension("new");
-    let _ = std::fs::remove_file(&new);
+    let gone = || !exe.exists();
+    if !gone() {
+        let _ = std::fs::remove_file(&new);
+    }
     // Exclusive, next to the exe: nobody else writes or reads it until it is verified and renamed.
     let file = if dev(exe) { None } else { std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&new).ok() };
     let Some(file) = file else { return Ok(Outcome::Available(r.tag)) };
     let result = download(get, &r, file).and_then(|()| swap(exe, &new));
-    if result.is_err() {
+    if result.is_err() && !gone() {
         let _ = std::fs::remove_file(&new);
     }
     result.map(|()| Outcome::Installed(r.tag))
@@ -449,7 +454,8 @@ fn swap(exe: &Path, new: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(&old);
     std::fs::rename(exe, &old).map_err(|e| format!("rename to .old: {e}"))?;
     std::fs::rename(new, exe).or_else(|e| {
-        let _ = std::fs::rename(&old, exe);
+        // The folder must not stay without a rustview.exe: a copy of the running one if it cannot get its name back.
+        let _ = std::fs::rename(&old, exe).or_else(|_| std::fs::copy(&old, exe).map(drop));
         Err(format!("rename .new: {e}"))
     })
 }
@@ -543,6 +549,12 @@ pub fn check_now(ctx: &egui::Context) -> bool {
 pub fn restart_later(shown: bool) {
     RESTART.store(true, Relaxed);
     RESTART_SHOWN.fetch_or(shown, Relaxed);
+}
+
+/// The close for `restart_later` was cancelled (unsaved edits): a later exit must not relaunch.
+pub fn disarm() {
+    RESTART.store(false, Relaxed);
+    RESTART_SHOWN.store(false, Relaxed);
 }
 
 /// The user clicked "Yeniden başlat" on the settings page.
@@ -715,6 +727,11 @@ mod tests {
         crate::lang::set(Some(crate::lang::Lang::En));
         assert_eq!(s("current").text().as_deref(), Some("Last checked 14.12.2026 10:30: up to date."));
         crate::lang::set(None);
+        // Installed and waiting, until this process is that version (or newer).
+        let mut installed = State { version: "99.0.0".into(), ..s("installed") };
+        assert_eq!(installed.text().as_deref(), Some("Son denetim 14.12.2026 10:30: 99.0.0 kuruldu, bir sonraki açılışta kullanılacak."));
+        installed.version = env!("CARGO_PKG_VERSION").into();
+        assert_eq!(installed.text().as_deref(), Some("Son denetim 14.12.2026 10:30: güncel."));
         // The file before this format kept the Turkish sentence in that line.
         assert_eq!(s("Son denetim 13.12.2026 09:00: güncel.").text(), None);
         assert_eq!(State::default().text(), None);
@@ -851,6 +868,29 @@ mod tests {
         drop(held);
         assert!(dev(Path::new(r"C:\kod\rustview\target\release\rustview.exe")) && !dev(&exe));
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_exe_never_loses_the_new_one() {
+        // As a swap whose rollback also failed would leave it: no rustview.exe, only the verified `.new`.
+        let exe = install("gone");
+        std::fs::rename(&exe, exe.with_extension("new")).unwrap();
+        let net = Net::release("v0.2.0", b"MZ new", sums_of(b"MZ new"));
+        assert_eq!(run(&|u, c| net.get(u, c), &exe, [0, 1, 0]), Ok(Outcome::Available("v0.2.0".into())));
+        assert_eq!(std::fs::read(exe.with_extension("new")).unwrap(), b"MZ old");
+        // No `.new` either: the download is kept once the swap cannot take the exe's place.
+        std::fs::remove_file(exe.with_extension("new")).unwrap();
+        assert!(run(&|u, c| net.get(u, c), &exe, [0, 1, 0]).is_err());
+        assert_eq!(std::fs::read(exe.with_extension("new")).unwrap(), b"MZ new");
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+
+    #[test]
+    fn cancelled_restart_is_disarmed() {
+        restart_later(true);
+        assert!(RESTART.load(Relaxed) && RESTART_SHOWN.load(Relaxed));
+        disarm();
+        assert!(!RESTART.load(Relaxed) && !RESTART_SHOWN.load(Relaxed));
     }
 
     /// The one real request: `cargo test --release -- --ignored real_api` (the repository has no release yet: 404).

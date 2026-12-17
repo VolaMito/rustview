@@ -143,11 +143,16 @@ pub fn setup(ctx: &egui::Context) {
 /// The font files: Windows 11's UI font (one variable file, so semibold costs no second read), else Windows 10's
 /// Segoe UI and its semibold; then the icons.
 fn read_fonts() -> [Option<Vec<u8>>; 3] {
-    let read = |file: &str| std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok();
+    let read = |file: &str| std::fs::read(font_file(file)).ok();
     match read("SegUIVar.ttf") {
         Some(f) => [Some(f), None, read("SegoeIcons.ttf")],
         None => [read("segoeui.ttf"), read("seguisb.ttf"), read("SegoeIcons.ttf")],
     }
+}
+
+/// A file in Windows' font folder, which follows the Windows folder (not always on C:).
+pub fn font_file(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(&std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts").join(name)
 }
 
 static READING: Mutex<Option<std::thread::JoinHandle<[Option<Vec<u8>>; 3]>>> = Mutex::new(None);

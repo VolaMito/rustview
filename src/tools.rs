@@ -6,6 +6,14 @@ fn signed(v: f32) -> String {
     if v.round() == 0.0 { "0".to_owned() } else { format!("{v:+.0}") }
 }
 
+/// Whether resizing `from` to `to` may go ahead: the result stays within the decoder's 512 MiB (what every other
+/// image here is), and the memory is there, as a failed allocation aborts the process with the edits.
+fn fits(from: [u32; 2], to: [u32; 2]) -> bool {
+    let pixels = to[0] as usize * to[1] as usize;
+    // Besides the result, Lanczos keeps an f32 copy (16 bytes a pixel) of the old width at the new height.
+    pixels * 4 <= 512 << 20 && Vec::<u8>::new().try_reserve_exact(pixels * 4 + from[0] as usize * to[1] as usize * 16).is_ok()
+}
+
 /// Apply (primary) and a secondary action side by side, each half the width; which one was clicked.
 fn actions(ui: &mut egui::Ui, on: bool, apply: &str, other: &str) -> (bool, bool) {
     let mut clicked = (false, false);
@@ -143,13 +151,14 @@ impl App {
                             && let Some([x, y, w, h]) = self.sel_px()
                             && let Some(path) = rfd::FileDialog::new().add_filter(t("Resim"), &EXTS).pick_file()
                         {
-                            match decode(&path) {
-                                Ok(extra) => {
+                            // `load`, not `decode`: a decoder panic on a broken file must not take the edits down.
+                            match load(&path, false) {
+                                Ok((extra, ..)) => {
                                     // Fits inside the selection without stretching.
                                     let extra = DynamicImage::ImageRgba8(extra).resize(w, h, imageops::FilterType::Lanczos3).into_rgba8();
                                     self.edit(|img| imageops::overlay(img, &extra, x as i64, y as i64));
                                 }
-                                Err(e) => self.status = t!("Açılamadı: {}", why(e)),
+                                Err(e) => self.status = t!("Açılamadı: {}", e),
                             }
                         }
                     });
@@ -300,8 +309,21 @@ impl App {
             );
             self.resize = Some((now, size));
             if ui.vertical_centered_justified(|ui| ui.add_enabled(size != now, Btn::secondary("", t("Boyutlandır")))).inner.clicked() {
-                self.reshape(|img| imageops::resize(img, size[0], size[1], imageops::FilterType::Lanczos3));
+                if fits(now, size) {
+                    self.reshape(|img| imageops::resize(img, size[0], size[1], imageops::FilterType::Lanczos3));
+                } else {
+                    self.status = t!("Yapılamadı: {}", t("bu boyut çok büyük"));
+                }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn resize_stays_within_the_decoder_limit() {
+        assert!(super::fits([6000, 4000], [12000, 8000]) && super::fits([100, 100], [8192, 16384]));
+        assert!(!super::fits([100, 100], [8193, 16384]) && !super::fits([6000, 4000], [16384, 16384]));
     }
 }

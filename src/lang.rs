@@ -357,6 +357,7 @@ const ROWS: &[[&str; 5]] = &[
     ["En boy oranını koru", "Keep aspect ratio", "Seitenverhältnis beibehalten", "Mantener la relación de aspecto", "Conserver les proportions"],
     ["Oranı koru", "Keep ratio", "Proportional", "Proporción", "Proportions"],
     ["Boyutlandır", "Resize", "Größe ändern", "Cambiar tamaño", "Redimensionner"],
+    ["bu boyut çok büyük", "this size is too large", "diese Größe ist zu groß", "este tamaño es demasiado grande", "cette taille est trop grande"],
     // video.rs
     ["dosya bulunamadı, bozuk ya da okunamıyor", "the file is missing, damaged or unreadable", "die Datei fehlt, ist beschädigt oder nicht lesbar", "el archivo no existe, está dañado o no se puede leer", "le fichier est introuvable, endommagé ou illisible"],
     ["dosyada oynatılacak görüntü ya da ses yok", "the file has no picture or sound to play", "die Datei enthält kein abspielbares Bild oder Audio", "el archivo no tiene imagen ni sonido que reproducir", "le fichier ne contient ni image ni son à lire"],
@@ -466,7 +467,7 @@ mod tests {
     #[test]
     fn the_ui_font_has_every_letter() {
         use ab_glyph::Font;
-        let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\SegUIVar.ttf") else { return };
+        let Ok(bytes) = std::fs::read(crate::theme::font_file("SegUIVar.ttf")) else { return };
         let font = ab_glyph::FontRef::try_from_slice(&bytes).unwrap();
         for c in ROWS.iter().flatten().flat_map(|s| s.chars()).filter(|c| *c != '\n') {
             assert!(font.glyph_id(c).0 != 0, "{c:?} U+{:04X}", c as u32);
