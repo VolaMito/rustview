@@ -173,20 +173,24 @@ fn options(s: &Settings) -> Vec<(&'static str, String)> {
         ("video-timing-offset", "0"),
         ("volume-max", "100"),
         ("sub-auto", "fuzzy"),
-        // Subtitles that are not UTF-8 are read as Windows Turkish, the usual .srt encoding here; it differs from
-        // Western European (cp1252) only in letters German, Spanish and French never use.
-        ("sub-codepage", "cp1254"),
     ];
     let mut o: Vec<(&str, String)> = QUIET.iter().chain(&fixed).map(|&(k, v)| (k, v.to_owned())).collect();
-    // Subtitles in the UI language first.
-    let slang = match lang::current() {
-        lang::Lang::Tr => "tr,tur",
-        lang::Lang::En => "en,eng",
-        lang::Lang::De => "de,ger,deu",
-        lang::Lang::Es => "es,spa",
-        lang::Lang::Fr => "fr,fre,fra",
+    // Subtitles in the UI language first; those that are not UTF-8 are read in its usual .srt encoding. Windows Turkish
+    // differs from Western European (cp1252) only in letters the others that use it here never do.
+    let (slang, codepage) = match lang::current() {
+        lang::Lang::Tr => ("tr,tur", "cp1254"),
+        lang::Lang::En => ("en,eng", "cp1254"),
+        lang::Lang::De => ("de,ger,deu", "cp1254"),
+        lang::Lang::Es => ("es,spa", "cp1254"),
+        lang::Lang::Fr => ("fr,fre,fra", "cp1254"),
+        lang::Lang::Pt => ("pt,por", "cp1254"),
+        lang::Lang::Ru => ("ru,rus", "cp1251"),
+        lang::Lang::Zh => ("zh,chi,zho", "gb18030"),
+        lang::Lang::Ja => ("ja,jpn", "cp932"),
+        lang::Lang::Ko => ("ko,kor", "cp949"),
     };
     o.push(("slang", slang.to_owned()));
+    o.push(("sub-codepage", codepage.to_owned()));
     o.push(("hwdec", if s.video_hwdec { "auto-safe" } else { "no" }.to_owned()));
     if !s.video_hwdec {
         // Skips the GPU interop setup (~90 ms of CUDA init in the render context).

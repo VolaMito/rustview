@@ -272,13 +272,13 @@ fn pretend_update() {
     update::pretend(update::State { last: Some(1), available: true, outcome, version, when });
 }
 
-/// The other languages, dark: every screen at 1280×800 and, for the longest (German, French), at 800×520 too; every
+/// The other languages, dark: every screen at 1280×800 and, for the longest (German, French, Russian), at 800×520 too; every
 /// settings page, the language menu open, and the update toast.
 fn languages() {
     pretend_update();
-    for l in [lang::Lang::En, lang::Lang::De, lang::Lang::Es, lang::Lang::Fr] {
+    for l in lang::ALL.into_iter().filter(|l| *l != lang::Lang::Tr) {
         lang::set(Some(l));
-        let sizes: &[[f32; 2]] = if matches!(l, lang::Lang::De | lang::Lang::Fr) { &[[1280.0, 800.0], [800.0, 520.0]] } else { &[[1280.0, 800.0]] };
+        let sizes: &[[f32; 2]] = if matches!(l, lang::Lang::De | lang::Lang::Fr | lang::Lang::Ru) { &[[1280.0, 800.0], [800.0, 520.0]] } else { &[[1280.0, 800.0]] };
         for &size in sizes {
             snap(size, egui::Theme::Dark);
             let mut h = harness(size, egui::Theme::Dark, 1.0);

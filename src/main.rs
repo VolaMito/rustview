@@ -1738,11 +1738,10 @@ impl App {
         if self.panel
             && self.tab == Tab::Add
             && !self.text.is_empty()
-            && let (Some(s), Some(font)) = (self.sel, edit::font())
+            && let (Some(s), Some(fonts)) = (self.sel, edit::fonts())
         {
-            use ab_glyph::Font;
-            // egui sizes text by the em square, ab_glyph by ascent minus descent.
-            let em = s.height() * zoom * font.units_per_em().unwrap_or(1.0) / font.height_unscaled();
+            // egui sizes text by the em square, `draw_text` by ascent minus descent.
+            let em = s.height() * zoom / edit::height_em(&fonts[0]);
             let [r, g, b] = self.color;
             // Laid out once at a fixed size and scaled, so dragging the selection does not fill the font atlas.
             let galley = painter.layout_no_wrap(self.text.clone(), FontId::proportional(64.0), Color32::from_rgb(r, g, b));

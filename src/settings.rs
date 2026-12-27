@@ -249,13 +249,14 @@ fn fold(s: &str) -> String {
         return s.chars().map(|c| if c == 'İ' { 'i' } else if c == 'I' { 'ı' } else { c }).collect::<String>().to_lowercase();
     }
     let plain = |c| match c {
-        'à' | 'á' | 'â' | 'ä' => 'a',
+        'à' | 'á' | 'â' | 'ã' | 'ä' => 'a',
         'ç' => 'c',
         'è' | 'é' | 'ê' | 'ë' => 'e',
         'í' | 'î' | 'ï' => 'i',
         'ñ' => 'n',
-        'ó' | 'ô' | 'ö' => 'o',
+        'ó' | 'ô' | 'õ' | 'ö' => 'o',
         'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ё' => 'е',
         c => c,
     };
     s.to_lowercase().chars().map(plain).collect()
@@ -433,7 +434,7 @@ fn search(ui: &mut egui::Ui, query: &mut String) {
             ui.label(RichText::new(SEARCH).size(14.0).color(p.text2));
             // Room for the clear button, so nothing spills past the box.
             let width = ui.available_width() - if query.is_empty() { 0.0 } else { theme::HIT + theme::S };
-            let edit = egui::TextEdit::singleline(query).hint_text(t("Ayarlarda ara")).frame(egui::Frame::NONE).desired_width(width).min_size(vec2(0.0, theme::HIT));
+            let edit = egui::TextEdit::singleline(query).hint_text(t("Ayarlarda ara")).frame(egui::Frame::NONE).desired_width(width).min_size(vec2(0.0, theme::HIT)).vertical_align(egui::Align::Center);
             let resp = ui.add(edit).accessible_name(t("Ayarlarda ara"));
             if !query.is_empty() && theme::icon_button(ui, "\u{E711}", t("Aramayı temizle")) {
                 query.clear();
@@ -517,6 +518,7 @@ impl App {
         // Every text is looked up each frame, so the next frame is in the new language.
         if self.settings.language != before.language {
             lang::set(self.settings.language);
+            theme::fonts(ui.ctx());
             ui.ctx().request_repaint();
         }
         if self.settings.video_hwdec != before.video_hwdec {
@@ -602,6 +604,8 @@ mod tests {
         assert!(fold("Black background").contains(&fold("BACK")) && fold("Image").contains(&fold("IMAGE")));
         lang::set(Some(lang::Lang::De));
         assert!(fold("Größe ändern").contains(&fold("ANDERN")));
+        lang::set(Some(lang::Lang::Ru));
+        assert!(fold("Чёрный фон").contains(&fold("ЧЕРН")));
         lang::set(None);
     }
 

@@ -1,8 +1,7 @@
 //! Pure image operations: no UI, so they can be tested.
 use crate::lang::k;
-use ab_glyph::{Font, FontVec, ScaleFont, point};
+use ab_glyph::{Font, FontRef, ScaleFont, point};
 use image::{Rgba, RgbaImage, imageops};
-use std::sync::OnceLock;
 
 /// Light and color sliders. Every field is -100..=100 and 0 leaves the image unchanged.
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -168,25 +167,38 @@ pub fn blur_region(img: &mut RgbaImage, [x, y, w, h]: [u32; 4], sigma: f32) {
     imageops::replace(img, &imageops::fast_blur(&part, sigma), x as i64, y as i64);
 }
 
-/// Segoe UI from Windows: has Turkish letters, and nothing to bundle.
-pub fn font() -> Option<&'static FontVec> {
-    static FONT: OnceLock<Option<FontVec>> = OnceLock::new();
-    FONT.get_or_init(|| FontVec::try_from_vec(std::fs::read(crate::theme::font_file("segoeui.ttf")).ok()?).ok())
-        .as_ref()
+/// Segoe UI from Windows (Turkish letters, nothing to bundle), then the Chinese, Japanese and Korean fonts for what it
+/// lacks, the UI language's first as on the screen. None without Segoe UI.
+pub fn fonts() -> Option<Vec<FontRef<'static>>> {
+    let face = |(file, index)| FontRef::try_from_slice_and_index(crate::theme::mapped(file)?, index).ok();
+    let mut cjk = crate::theme::CJK;
+    cjk.sort_by_key(|(lang, _)| *lang != crate::lang::current());
+    let segoe = face(("segoeui.ttf", 0))?;
+    Some(std::iter::once(segoe).chain(cjk.into_iter().filter_map(|(_, [regular, _])| face(regular))).collect())
 }
 
-/// Draws one line of text whose top-left corner is (x, y) and whose line height is `px`.
-pub fn draw_text(img: &mut RgbaImage, font: &impl Font, text: &str, x: f32, y: f32, px: f32, color: [u8; 3]) {
-    let scaled = font.as_scaled(px);
+/// ab_glyph sizes text by ascent minus descent; this many em squares are that in `font`.
+pub fn height_em(font: &impl Font) -> f32 {
+    font.height_unscaled() / font.units_per_em().unwrap_or(1.0)
+}
+
+/// Draws one line of text whose top-left corner is (x, y) and whose line height is `px`, each letter in the first of
+/// `fonts` that has it: on the first font's baseline and at its em size.
+pub fn draw_text(img: &mut RgbaImage, fonts: &[impl Font], text: &str, x: f32, y: f32, px: f32, color: [u8; 3]) {
+    let Some(first) = fonts.first() else { return };
+    let baseline = y + first.as_scaled(px).ascent();
     let (mut pen, mut prev) = (x, None);
     for ch in text.chars() {
+        let at = fonts.iter().position(|f| f.glyph_id(ch).0 != 0).unwrap_or(0);
+        let (font, px) = (&fonts[at], px * height_em(&fonts[at]) / height_em(first));
+        let scaled = font.as_scaled(px);
         let id = scaled.glyph_id(ch);
-        if let Some(prev) = prev {
+        if let Some((_, prev)) = prev.filter(|(of, _)| *of == at) {
             pen += scaled.kern(prev, id);
         }
-        let glyph = id.with_scale_and_position(px, point(pen, y + scaled.ascent()));
+        let glyph = id.with_scale_and_position(px, point(pen, baseline));
         pen += scaled.h_advance(id);
-        prev = Some(id);
+        prev = Some((at, id));
         let Some(outline) = font.outline_glyph(glyph) else { continue };
         let min = outline.px_bounds().min;
         outline.draw(|gx, gy, cover| {
@@ -222,12 +234,27 @@ mod tests {
 
     #[test]
     fn text_draws_and_survives_the_edges() {
-        let Some(font) = font() else { return };
+        let Some(fonts) = fonts() else { return };
         let mut img = RgbaImage::from_pixel(60, 30, Rgba([0, 0, 0, 255]));
-        draw_text(&mut img, font, "Şğı", 2.0, 2.0, 20.0, [255, 255, 255]);
+        draw_text(&mut img, &fonts, "Şğı", 2.0, 2.0, 20.0, [255, 255, 255]);
         assert!(img.pixels().any(|p| p.0[0] > 200));
         // Mostly outside the image: must clip, not panic.
-        draw_text(&mut img, font, "taşan uzun yazı", -30.0, 20.0, 40.0, [255, 0, 0]);
+        draw_text(&mut img, &fonts, "taşan uzun yazı", -30.0, 20.0, 40.0, [255, 0, 0]);
+    }
+
+    #[test]
+    fn letters_segoe_lacks_come_from_the_cjk_fonts() {
+        let Some(fonts) = fonts().filter(|f| f.len() == 4) else { return };
+        let draw = |text: &str, fonts: &[FontRef]| {
+            let mut img = RgbaImage::from_pixel(120, 40, Rgba([0, 0, 0, 255]));
+            draw_text(&mut img, fonts, text, 2.0, 2.0, 32.0, [255, 255, 255]);
+            img
+        };
+        for text in ["写真", "照片", "사진"] {
+            // Segoe UI alone gives its empty box.
+            assert!(fonts[0].glyph_id(text.chars().next().unwrap()).0 == 0 && draw(text, &fonts) != draw(text, &fonts[..1]), "{text}");
+        }
+        assert_eq!(draw("Işık", &fonts), draw("Işık", &fonts[..1]), "Segoe UI's own letters stay as they were");
     }
 
     fn gray(w: u32, h: u32) -> RgbaImage {

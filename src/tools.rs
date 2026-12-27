@@ -135,10 +135,10 @@ impl App {
                             if add.on_disabled_hover_text(need_sel).clicked()
                                 && let Some([x, y, _, h]) = self.sel_px()
                             {
-                                match edit::font() {
-                                    Some(font) => {
+                                match edit::fonts() {
+                                    Some(fonts) => {
                                         let (text, color) = (self.text.clone(), self.color);
-                                        self.edit(|img| edit::draw_text(img, font, &text, x as f32, y as f32, h as f32, color));
+                                        self.edit(|img| edit::draw_text(img, &fonts, &text, x as f32, y as f32, h as f32, color));
                                     }
                                     None => self.status = t("Segoe UI yazı tipi bulunamadı").to_owned(),
                                 }

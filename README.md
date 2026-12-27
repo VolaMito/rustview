@@ -14,7 +14,7 @@ A fast, light photo viewer and editor and video player for Windows 11, written i
 - **Photos:** crop, straighten, rotate, resize, light and color, filters, sharpen, blur and mosaic, text and picture overlays, undo and redo. Animated GIF, WebP and PNG play; HEIC and AVIF open when Windows has their extensions from the Microsoft Store. An info panel (I) shows the camera details, and the right-click menu copies, prints, sets the wallpaper, or saves a copy without the location.
 - **Video:** plays anything mpv plays, with GPU decoding, subtitles (Turkish code pages included), audio tracks, speed, frame grab, and resume where you left off. Mark a start and an end (I, O) and save that part without re-encoding.
 - **Fits Windows 11:** dark and light theme, your accent color, a tray icon, optional start with Windows.
-- **Languages:** English, Deutsch, Español, Français and Türkçe; it follows the Windows display language, or pick one in Settings → Appearance.
+- **Languages:** English, Deutsch, Español, Français, Português (Brasil), Türkçe, Русский, 简体中文, 日本語 and 한국어; it follows the Windows display language, or pick one in Settings → Appearance.
 
 ## Install
 

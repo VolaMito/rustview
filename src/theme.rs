@@ -4,6 +4,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Rect, Response, Role, Sense, Shadow, Stroke, StrokeKind, Ui,
     Vec2, Widget, WidgetInfo, pos2, vec2,
 };
+use crate::lang::Lang;
 use std::sync::{Mutex, OnceLock};
 
 /// Corner radius of panels, cards and popups; of buttons, inputs and rows.
@@ -155,6 +156,41 @@ pub fn font_file(name: &str) -> std::path::PathBuf {
     std::path::Path::new(&std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts").join(name)
 }
 
+/// Windows' Chinese, Japanese and Korean UI fonts, regular and semibold: the file and the face in it.
+pub const CJK: [(Lang, [(&str, u32); 2]); 3] = [
+    (Lang::Zh, [("msyh.ttc", 1), ("msyhbd.ttc", 1)]),
+    (Lang::Ja, [("YuGothM.ttc", 1), ("YuGothB.ttc", 2)]),
+    (Lang::Ko, [("malgun.ttf", 0), ("malgunbd.ttf", 0)]),
+];
+
+/// A font of Windows mapped into memory, once, for as long as the app runs. The CJK fonts are 12-18 MB each: mapped,
+/// only the parts that are used are ever read.
+pub fn mapped(name: &'static str) -> Option<&'static [u8]> {
+    static MAPS: Mutex<Vec<(&str, Option<&[u8]>)>> = Mutex::new(Vec::new());
+    let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, map)) = maps.iter().find(|(n, _)| *n == name) {
+        return *map;
+    }
+    let map = map(&font_file(name));
+    maps.push((name, map));
+    map
+}
+
+fn map(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    unsafe {
+        let mapping = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None).ok()?;
+        // The view keeps the mapping and the file; it is never unmapped, so the slice lives as long as the app.
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        let _ = CloseHandle(mapping);
+        (!view.Value.is_null()).then(|| std::slice::from_raw_parts(view.Value.cast(), len))
+    }
+}
+
 static READING: Mutex<Option<std::thread::JoinHandle<[Option<Vec<u8>>; 3]>>> = Mutex::new(None);
 
 /// Starts reading the fonts (~3 ms) at process start, while the window and OpenGL are made, so `setup` need not wait.
@@ -162,7 +198,8 @@ pub fn preload() {
     *READING.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::spawn(read_fonts));
 }
 
-fn fonts(ctx: &egui::Context) {
+/// Also run again when the UI language changes: it decides which CJK font comes first.
+pub fn fonts(ctx: &egui::Context) {
     use egui::epaint::text::{FontData, FontTweak, VariationCoords};
     let started = READING.lock().unwrap_or_else(|e| e.into_inner()).take();
     let [text, bold, icons] = started.and_then(|t| t.join().ok()).unwrap_or_else(read_fonts).map(|f| f.map(FontData::from_owned));
@@ -178,14 +215,30 @@ fn fonts(ctx: &egui::Context) {
             fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(data));
         }
     }
-    let has = |n: &str| fonts.font_data.contains_key(n);
-    if has("icons") {
-        // Last, so it only fills in the icon glyphs.
+    let [has_ui, semibold, has_icons] = ["ui", "ui-semibold", "icons"].map(|n| fonts.font_data.contains_key(n));
+    let has = |n: &str| if n == "ui" { has_ui } else { semibold };
+    if has_icons {
+        // After the text fonts, so it only fills in the icon glyphs; before the CJK ones, which have others there.
         fallback.push("icons".to_owned());
     }
-    let family = |first: &str| has(first).then(|| first.to_owned()).into_iter().chain(fallback.iter().cloned()).collect::<Vec<_>>();
-    let regular = family("ui");
-    let bold = if has("ui-semibold") { family("ui-semibold") } else { regular.clone() };
+    // Chinese, Japanese and Korean, for those languages and for file names in any. They share code points drawn
+    // differently, so the UI language's own font goes first.
+    let mut cjk = CJK;
+    cjk.sort_by_key(|(lang, _)| *lang != crate::lang::current());
+    let [regular_cjk, bold_cjk] = [0, 1].map(|weight| {
+        let face = |(file, index)| Some((file, FontData { index, ..FontData::from_static(mapped(file)?) }));
+        cjk.iter().filter_map(|(_, faces)| face(faces[weight])).collect::<Vec<_>>()
+    });
+    let mut family = |first: &str, cjk: Vec<(&'static str, FontData)>| {
+        let mut names: Vec<_> = has(first).then(|| first.to_owned()).into_iter().chain(fallback.iter().cloned()).collect();
+        for (file, data) in cjk {
+            fonts.font_data.insert(file.to_owned(), std::sync::Arc::new(data));
+            names.push(file.to_owned());
+        }
+        names
+    };
+    let regular = family("ui", regular_cjk);
+    let bold = family(if semibold { "ui-semibold" } else { "ui" }, bold_cjk);
     fonts.families.insert(FontFamily::Proportional, regular);
     fonts.families.insert(FontFamily::Name("semibold".into()), bold);
     ctx.set_fonts(fonts);

@@ -45,6 +45,11 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "de"; MessagesFile: "compiler:Languages\German.isl"
 Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
 Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
+Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
+; No Chinese: Inno Setup does not ship it, so the setup is in English there. The app itself is not.
 
 [CustomMessages]
 tr.LaunchApp=rustview'ı başlat
@@ -52,16 +57,28 @@ en.LaunchApp=Start rustview
 de.LaunchApp=rustview starten
 es.LaunchApp=Iniciar rustview
 fr.LaunchApp=Démarrer rustview
+pt.LaunchApp=Iniciar o rustview
+ru.LaunchApp=Запустить rustview
+ja.LaunchApp=rustview を起動
+ko.LaunchApp=rustview 시작
 tr.StillOpen=rustview hâlâ açık, kaydedilmemiş bir düzenleme olabilir. rustview'ı kapatıp kurulumu yeniden başlat.
 en.StillOpen=rustview is still open, maybe with unsaved edits. Close rustview and run setup again.
 de.StillOpen=rustview ist noch geöffnet, eventuell mit nicht gespeicherten Änderungen. rustview schließen und Setup erneut ausführen.
 es.StillOpen=rustview sigue abierto, quizá con cambios sin guardar. Cierra rustview y vuelve a ejecutar el instalador.
 fr.StillOpen=rustview est toujours ouvert, peut-être avec des modifications non enregistrées. Fermez rustview et relancez l'installation.
+pt.StillOpen=O rustview ainda está aberto, talvez com edições não salvas. Feche o rustview e execute a instalação de novo.
+ru.StillOpen=rustview всё ещё открыт, возможно, есть несохранённые изменения. Закройте rustview и запустите установку снова.
+ja.StillOpen=rustview がまだ開いています。未保存の編集があるかもしれません。rustview を閉じてから、もう一度セットアップを実行してください。
+ko.StillOpen=rustview가 아직 열려 있으며 저장되지 않은 편집 내용이 있을 수 있습니다. rustview를 닫고 설치를 다시 실행하세요.
 tr.DeleteSettings=rustview'ın ayarları ve son açılan dosyalar listesi de silinsin mi?
 en.DeleteSettings=Also delete rustview's settings and its list of recent files?
 de.DeleteSettings=Auch die Einstellungen von rustview und die Liste der zuletzt geöffneten Dateien löschen?
 es.DeleteSettings=¿Eliminar también la configuración de rustview y su lista de archivos recientes?
 fr.DeleteSettings=Supprimer aussi les paramètres de rustview et sa liste de fichiers récents ?
+pt.DeleteSettings=Excluir também as configurações do rustview e a lista de arquivos recentes?
+ru.DeleteSettings=Удалить также параметры rustview и список недавних файлов?
+ja.DeleteSettings=rustview の設定と最近使用したファイルの一覧も削除しますか？
+ko.DeleteSettings=rustview 설정과 최근 파일 목록도 삭제할까요?
 
 [InstallDelete]
 ; Left by the in-app updater.

@@ -1,6 +1,6 @@
 [package]
 name = "rustview"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 
 [dependencies]
@@ -35,6 +35,8 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    # The CJK fonts are mapped, not read (src/theme.rs).
+    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
