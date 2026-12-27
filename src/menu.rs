@@ -253,10 +253,9 @@ impl App {
 }
 
 impl App {
-    /// Hands the file to Windows' print verb, on its own thread (the shell may take a moment). Every image type has
-    /// one whatever app opens it (`HKCR\SystemFileAssociations\image\shell\print`: Windows' photo printing wizard).
-    /// It prints the file, so not with unsaved edits, which would not be on paper. Never from tests or the bench:
-    /// it opens a dialog.
+    /// Hands the file to Windows' print verb (its photo printing wizard), on its own thread (the shell may take a
+    /// moment). A type Windows has no such verb for (WebP) is printed from a PNG copy. It prints the file, so not with
+    /// unsaved edits, which would not be on paper. Never from tests or the bench: it opens a dialog.
     pub(super) fn print(&mut self, ctx: &egui::Context) {
         let Some(path) = self.path.clone().filter(|_| self.img.is_some()) else { return };
         if self.modified() {
@@ -267,30 +266,70 @@ impl App {
             return;
         }
         let (tx, ctx) = (self.news.0.clone(), ctx.clone());
-        std::thread::spawn(move || unsafe {
+        std::thread::spawn(move || {
+            use windows::Win32::Foundation::ERROR_NO_ASSOCIATION;
             use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-            use windows::Win32::UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL};
             // The shell's verbs may use COM; it asks for an apartment-threaded caller.
-            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            let file = HSTRING::from(path.as_os_str());
-            // NOASYNC: this thread ends right after, so the shell must finish handing over before the call returns.
-            let mut info = SHELLEXECUTEINFOW {
-                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-                fMask: SEE_MASK_NOASYNC,
-                lpVerb: windows::core::w!("print"),
-                lpFile: windows::core::PCWSTR(file.as_ptr()),
-                nShow: SW_SHOWNORMAL.0,
-                ..Default::default()
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let printed = match shell_print(&path) {
+                Err(e) if e.code() == ERROR_NO_ASSOCIATION.to_hresult() => {
+                    // Decoded again, so the photo is not copied for every print; a panic in there is only a failed print.
+                    let copy = std::panic::catch_unwind(|| print_copy(&path, &std::env::temp_dir()));
+                    matches!(copy, Ok(Ok(copy)) if shell_print(&copy).is_ok())
+                }
+                r => r.is_ok(),
             };
-            if ShellExecuteExW(&mut info).is_err() {
+            if !printed {
                 let _ = tx.send(t("Yazdırılamadı").to_owned());
                 ctx.request_repaint();
             }
             if com {
-                CoUninitialize();
+                unsafe { CoUninitialize() };
             }
         });
     }
+}
+
+/// The shell's print verb on `path`. No error box of its own: the caller tries again or says so itself.
+fn shell_print(path: &Path) -> windows::core::Result<()> {
+    use windows::Win32::UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL};
+    let file = HSTRING::from(path.as_os_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // NOASYNC: the calling thread ends right after, so the shell must finish handing over before this returns.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: windows::core::w!("print"),
+        lpFile: windows::core::PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
+const PRINT_COPY: &str = "rustview-yazdir-";
+
+/// Writes `path` as a PNG into `dir` for printing: upright, with its color profile, the first frame of an animation.
+/// The wizard reads it for as long as it is open and does not say when it is done, so the copy stays; those older than
+/// a day are removed here.
+fn print_copy(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let now = std::time::SystemTime::now();
+    for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let ours = old.file_name().to_str().is_some_and(|n| n.starts_with(PRINT_COPY) && n.ends_with(".png"));
+        let age = || old.metadata().and_then(|m| m.modified()).ok().and_then(|m| now.duration_since(m).ok());
+        if ours && age().is_some_and(|a| a.as_secs() > 24 * 60 * 60) {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    let img = decode(path)?;
+    let stamp = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let out = dir.join(format!("{PRINT_COPY}{stamp}.png"));
+    let written = std::fs::File::create_new(&out).map(std::io::BufWriter::new).map_err(|e| e.to_string()).and_then(|file| {
+        img.write_with_encoder(with_metadata(image::codecs::png::PngEncoder::new(file), metadata(path, true).0, None)).map_err(|e| e.to_string())
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&out);
+    }
+    written.map(|()| out)
 }
 
 #[cfg(test)]
@@ -305,6 +344,37 @@ mod tests {
         app.print(&egui::Context::default());
         assert_eq!(app.status, t("Önce kaydet: kaydedilmemiş düzenlemeler yazdırılmaz"));
         assert!(app.news.1.try_recv().is_err(), "nothing sent to the shell");
+    }
+
+    #[test]
+    fn a_type_windows_cannot_print_is_copied_to_png() {
+        let dir = std::env::temp_dir().join(format!("rustview-yazdirma-ç-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("deniz kenarı.webp");
+        let img = RgbaImage::from_fn(6, 4, |x, y| image::Rgba([x as u8 * 40, y as u8 * 60, 90, if x == 0 { 0 } else { 255 }]));
+        let file = std::fs::File::create(&src).unwrap();
+        img.write_with_encoder(image::codecs::webp::WebPEncoder::new_lossless(file)).unwrap();
+        // One copy left from last week, one a wizard may still show, and a file that is not ours.
+        let (old, open, other) = (dir.join(format!("{PRINT_COPY}1.png")), dir.join(format!("{PRINT_COPY}2.png")), dir.join("tatil.png"));
+        let week = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 60 * 60);
+        for (path, aged) in [(&old, true), (&open, false), (&other, true)] {
+            let file = std::fs::File::create(path).unwrap();
+            if aged {
+                file.set_modified(week).unwrap();
+            }
+        }
+
+        let copy = print_copy(&src, &dir).unwrap();
+        assert_eq!(copy.extension().unwrap(), "png");
+        assert!(decode(&copy).unwrap() == decode(&src).unwrap(), "same pixels, transparency too");
+        assert!(!old.exists() && open.exists() && other.exists() && src.exists());
+
+        std::fs::write(&src, b"RIFF bozuk").unwrap();
+        let count = || std::fs::read_dir(&dir).unwrap().count();
+        let before = count();
+        assert!(print_copy(&src, &dir).is_err() && count() == before, "a broken file leaves no copy");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
