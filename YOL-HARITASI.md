@@ -72,5 +72,6 @@ Ek program indirtmeyen işler (araştırma 2026-12-13; talep kanıtı yalnızca 
 - 2026-12-17: açılış süresi ÖLÇÜLMEDİ (bench ekran dışı pencere açtığı için çalıştırılmadı); açılış yoluna eklenenler kod okunarak denetlendi: `decode` içinde 4 baytlık `ftyp` karşılaştırması, `heal` iş parçacığında ~90 kayıt defteri okuması, erken dönen `animate`. Sakin bir anda `--bench` ile doğrula.
 
 ## Yayın
-- 2026-12-17: v0.1.3 hazır (A3, A4, sağlamlaştırma) ama YAYINLANMADI: `yayinla.ps1` derlerken bellek azlığı yüzünden durduruldu; etiket/push yok. Sakin anda `.\yayinla.ps1 0.1.3 "notlar"` ile yayınla. Toplantı notları `..\rustview-ekip\toplanti-NN.md`.
+- 2026-12-27: v0.1.4: WebP yazdırma düzeldi (Windows'ta WebP için yazdırma komutu yok; PNG kopyası yazdırılıyor). 0.1.3 gerçek pencerede üretilmiş dosyalarla denendi: bilgi paneli, hareketli GIF/WebP/PNG, HEIC, AVIF, dikey video kesme, duvar kâğıdı, yazdırma penceresi çalışıyor. Denenmedi: gerçek telefon dosyaları, düzenleyip kaydetme, konumsuz kopya, açılış süresi. Bilinen: kesitte ses işaretlenen yerde biter, görüntü sonraki anahtar kareye kadar (~2 sn) sessiz sürer.
+- 2026-12-17: v0.1.3 yayınlandı (A3, A4, sağlamlaştırma). Toplantı notları `..\rustview-ekip\toplanti-NN.md`.
 - 2026-12-15: v0.1.0 yayınlandı (github.com/VolaMito/rustview). Sonraki sürüm: Cargo.toml sürümünü artır, commit, `.\yayinla.ps1 0.1.1 "notlar"`. İlk gerçek güncelleme denemesi 0.1.1 ile olacak (indirme, exe değişimi, yeniden başlama hiç denenmedi).
