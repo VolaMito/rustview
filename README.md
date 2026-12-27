@@ -1,5 +1,7 @@
 # rustview
 
+**English** · [Türkçe](README.tr.md)
+
 <img src="assets/logo.png" width="96" align="right" alt="">
 
 A fast, light photo viewer and editor and video player for Windows 11, written in Rust. It is meant to replace Windows Photos and the Windows video player as your default app.
